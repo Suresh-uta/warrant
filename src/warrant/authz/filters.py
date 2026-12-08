@@ -28,7 +28,7 @@ query, on every leg (keyword and vector), before scoring.
 
 from dataclasses import dataclass
 
-from .models import ALL_GROUPS, Principal
+from .models import ALL_GROUPS, DocumentACL, Principal
 
 
 @dataclass(frozen=True)
@@ -63,6 +63,30 @@ class AclFilter:
         single most dangerous translation mistake available here.
         """
         return self.clearance_ceiling is None
+
+
+def admits(acl_filter: AclFilter, acl: DocumentACL) -> bool:
+    """Whether this filter permits content governed by ``acl``.
+
+    **This is the reference semantics for every store adapter.** A real store
+    expresses the filter in its own query language — a Postgres ``WHERE``, an
+    OpenSearch bool filter — and that translation is where leaks are born. The
+    rule is written out once, here, so an adapter has something exact to be
+    checked against rather than a paragraph of prose to interpret.
+
+    It must agree with ``policy.authorize`` on every input; ``tests/authz``
+    asserts that directly. Drift one way leaks content, and the other way
+    silently drops results a caller was entitled to see.
+    """
+    if acl.min_clearance is not None:
+        # A caller with no clearance clears no bar. Reading "no ceiling" as
+        # "unbounded" here would invert the policy, and is the single most
+        # dangerous mistranslation available to an adapter.
+        if acl_filter.excludes_all_clearance_gated:
+            return False
+        if acl.min_clearance > acl_filter.clearance_ceiling:
+            return False
+    return bool(acl.allowed_groups & acl_filter.group_terms)
 
 
 def acl_filter_for(principal: Principal) -> AclFilter:

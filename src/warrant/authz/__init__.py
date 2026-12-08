@@ -4,7 +4,7 @@ See ``policy.py`` for why, and ``docs/decisions/0002-authorization-is-not-plugga
 for the full rationale.
 """
 
-from .filters import AclFilter, acl_filter_for
+from .filters import AclFilter, acl_filter_for, admits
 from .models import (
     ALL_GROUPS,
     HUMAN,
@@ -24,6 +24,7 @@ __all__ = [
     "DocumentACL",
     "Principal",
     "acl_filter_for",
+    "admits",
     "assert_authorized",
     "authorize",
 ]
