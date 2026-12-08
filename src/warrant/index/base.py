@@ -153,6 +153,15 @@ class ChunkStore(ABC):
         """
 
     @abstractmethod
+    def scan_documents(self) -> Iterator[Document]:
+        """Every document record, **unfiltered**. For reconciliation only.
+
+        Reconciliation has to diff what is indexed against what the source
+        still has, which means seeing everything regardless of who is asking.
+        Named like ``scan_all`` for the same reason.
+        """
+
+    @abstractmethod
     def scan_all(self) -> Iterator[Chunk]:
         """Every chunk, in no order, **with no access filtering at all**.
 

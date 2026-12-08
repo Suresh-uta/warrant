@@ -95,6 +95,10 @@ class InMemoryChunkStore(ChunkStore):
 
         if not self._by_document.get(document_id):
             self._by_document.pop(document_id, None)
+        # A full delete removes the metadata too, so a deleted document
+        # leaves nothing behind that reconciliation would keep rediscovering.
+        if keep_version is None:
+            self._documents.pop(document_id, None)
         return len(doomed)
 
     # -- reading -----------------------------------------------------------
@@ -174,6 +178,9 @@ class InMemoryChunkStore(ChunkStore):
         if not admits(acl_filter_for(principal), chunk.acl):
             return None  # indistinguishable from absent, on purpose
         return chunk
+
+    def scan_documents(self) -> Iterator[Document]:
+        return iter(list(self._documents.values()))
 
     def scan_all(self) -> Iterator[Chunk]:
         return iter(list(self._chunks.values()))

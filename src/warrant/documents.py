@@ -143,6 +143,12 @@ class Document:
         source_uri: Where it came from, in that connector's terms.
         acl: The access rule. Copied onto every chunk — see ``Chunk``.
         content_hash: Hash of the raw bytes.
+        config_hash: Which pipeline configuration produced this document's
+            chunks — parser, chunker settings, context model, embedding
+            model. Stored so that changing any of them is *detected*: without
+            it, swapping the embedding model leaves an index quietly holding
+            two models' vectors, which raises nothing and makes rankings
+            meaningless.
         title: Human-readable name, used in citations.
         effective_date: When the content took effect, if stated.
         expiry_date: When it stops being current, if stated. Drives the
@@ -157,6 +163,7 @@ class Document:
     source_uri: str
     acl: DocumentACL
     content_hash: str
+    config_hash: str | None = None
     title: str | None = None
     effective_date: date | None = None
     expiry_date: date | None = None
