@@ -2,138 +2,184 @@
 
 **Retrieval that respects who's asking.** Permission-aware RAG with grounded citations.
 
-> Status: pre-alpha. The authorization core and its red-team test suite are
-> implemented. Parsing, retrieval, and answering are scaffolded interfaces.
-> See [Roadmap](#roadmap).
+> Status: early, and usable end to end. Ingest a folder, ask a question, get a
+> cited answer that only draws on documents the caller may read. Runs with no
+> cloud account; Bedrock and OpenSearch adapters are there when you want them.
+> **Not yet evaluated** — see [Honest limitations](#honest-limitations).
 
-Most RAG frameworks assume every document is equally readable by every user.
-That assumption holds for a public docs site and breaks the moment you point
-the same pipeline at a document store where some things are restricted — which
-is where most internal RAG pilots quietly die.
-
-Warrant treats access control as a retrieval concern rather than a
-post-processing step, and treats "did we leak anything?" as a test you run on
-every change rather than a question you answer in a review.
+Most RAG systems assume every document is equally readable by every user. That
+holds for a public docs site and breaks the moment the same pipeline points at
+a store where some things are restricted — which is where most internal RAG
+pilots quietly die.
 
 **New here?** [`docs/problems.md`](docs/problems.md) explains the five reasons
-retrieval projects stall before they reach the documents worth searching.
+those projects stall. [The diagrams](https://suresh-uta.github.io/warrant/) show
+how this one is built.
 
 ## What makes it different
 
-- **Filters applied inside every search leg, before scoring.** Keyword and
-  vector both. Restricted content is never a candidate, never reaches a
-  reranker, never reaches a model.
+- **Filters inside every search leg, before scoring.** Keyword and vector both.
+  Restricted content is never a candidate, never reaches a reranker, never
+  reaches a model.
 - **A fixed authorization policy, not a pluggable one.** Identity resolution is
-  yours; the access rule is shared, so eval results actually mean something.
-- **Red-team probes on every run.** Insufficient clearance, wrong group,
+  yours; the access rule is shared, so eval results can mean something.
+- **Red-team probes on every run.** Wrong group, insufficient clearance,
   hierarchy traversal — asserted as tests, with the denial *reason* checked.
-- **Citations as a contract.** Every factual claim traceable to document,
-  section, and page.
+- **Citations as a contract.** Document, section, page.
 - **Staleness disclosed, not inferred.** Expired sources are flagged from
   metadata in code, never left to the model to notice.
 
+## Quickstart
+
+```sh
+git clone https://github.com/Suresh-uta/warrant && cd warrant
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+pytest
+```
+
+Then point it at a folder of Markdown. Access rules live in front matter:
+
+```markdown
+---
+title: Refund Policy
+allowed_groups: [support]
+---
+
+# Refund Policy
+
+## Approval limits
+
+Refunds over 500 require manager approval.
+```
+
+```python
+from warrant.answer import AnswerService
+from warrant.embedding import HashingEmbedder
+from warrant.identity import StaticIdentityResolver, Subject
+from warrant.index import InMemoryChunkStore
+from warrant.ingest import IngestPipeline
+from warrant.llm import ExtractiveModel
+from warrant.sources import FileSystemSource
+
+embedder, store = HashingEmbedder(), InMemoryChunkStore()
+IngestPipeline(FileSystemSource("./docs"), store, embedder).ingest_all()
+
+resolver = StaticIdentityResolver(
+    {
+        "tok-agent": Subject("agent@example.test", frozenset({"support"}), clearance=5),
+    }
+)
+answers = AnswerService(store, embedder, ExtractiveModel())
+
+answer = answers.answer(
+    "who approves a refund over 500",
+    principal=resolver.resolve("tok-agent"),
+)
+print(answer.text)
+# Approval limits
+#
+# Refunds over 500 require manager approval.
+
+print(answer.citations[0].locator)
+# Refund Policy § Refund Policy > Approval limits
+```
+
+No credentials, no network, no model — the stand-ins are deterministic so the
+whole pipeline runs in CI. Swap in Bedrock when you want real answers.
+
 ## The access model
 
-Two orthogonal primitives, both opaque to the engine:
+Two primitives, both opaque to the engine:
 
 ```yaml
 access:
-  min_clearance: 3                      # optional ordinal tier
-  allowed_groups: [finance, legal]      # caller needs at least one
+  min_clearance: 3                 # optional ordinal tier
+  allowed_groups: [finance, legal] # caller needs at least one
 ```
 
-They are an **AND**. A caller must clear the tier *and* belong to a listed
-group — high clearance is not a master key.
+They are an **AND**. Clear the tier *and* belong to a listed group — high
+clearance is not a master key.
 
 ```python
 from warrant.authz import DocumentACL, Principal, authorize
 
 caller = Principal.build("user@example.test", groups={"engineering"}, clearance=9)
-acl = DocumentACL.build(allowed_groups={"finance"}, min_clearance=3)
-
-authorize(caller, acl)
+authorize(caller, DocumentACL.build({"finance"}, min_clearance=3))
 # Decision(allowed=False, reason='no_group_overlap')
 ```
 
-Your organization maps its own identity system onto these via an
-`IdentityResolver`. No seniority tiers? Never set `min_clearance`. Purely
-group-based directory? Use `allowed_groups` alone.
+Your organisation maps its own directory onto these through an
+`IdentityResolver`, which expands group membership **upward**: someone in
+`finance-treasury` is part of `finance`, but not the reverse.
 
-Public is **explicit**: `allowed_groups: ["*"]`. An ACL naming no groups is
-treated as malformed metadata and denied, so an uploader who forgets the field
-gets an invisible document rather than an exposed one.
+Public is explicit: `allowed_groups: ["*"]`. An ACL naming no groups is treated
+as malformed metadata and denied — a forgotten field yields an invisible
+document, never an exposed one.
 
-## Quickstart
+## What's built
 
-Not yet runnable end to end — the ingest and query paths are the next
-milestones. What works today:
+| | |
+|---|---|
+| **authz** | the fixed policy, the retrieval filter, red-team probes |
+| **identity** | resolver interface, group-hierarchy expansion |
+| **sources** | `fetch` / `list` / `resolve_acl`; local filesystem |
+| **parsing** | Markdown, DOCX, PDF — structure preserved, tables kept whole |
+| **chunking** | section-aware, atomic blocks never split, sized in tokens |
+| **enrichment** | per-chunk context, with the prompt-caching economics handled |
+| **embedding** | interface + deterministic fake, Titan and Cohere on Bedrock |
+| **index** | in-memory reference store, OpenSearch adapter |
+| **retrieval** | hybrid BM25 + vector, fused by rank; bounded multi-hop loop |
+| **answer** | citations, computed staleness warnings, groundedness check |
+| **ingest** | idempotent pipeline, safe permission updates, reconciliation |
+| **api** | FastAPI surface |
 
-```sh
-git clone https://github.com/OWNER/warrant && cd warrant
-pip install -e ".[dev]"
-pytest tests/authz -v        # the red-team probes
-```
+## Adapters
 
-## Architecture
+Everything external sits behind an interface with a working fake, so tests
+never need credentials.
 
-```
-ingest                                  query
-──────                                  ─────
-SourceConnector                         IdentityResolver
-  fetch / list / resolve_acl              → Principal (verified, server-side)
-       │                                       │
-       ▼                                       ▼
-  parse → blocks        (structure kept)   AclFilter
-       │                                       │
-       ▼                                       ▼
-  chunk                 (tables atomic)   hybrid search ── keyword leg ─┐
-       │                                   (filter applied            ├─→ rerank
-       ▼                                    inside BOTH legs,         │
-  enrich                (context prepended) before scoring) ─ vector ─┘
-       │                                       │
-       ▼                                       ▼
-  embed → VectorStore ◄──── same store ──► answer + citations
-                                               │
-                                               ▼
-                                     groundedness + staleness
-```
+| Interface | Local default | Production |
+|---|---|---|
+| `EmbeddingProvider` | `HashingEmbedder` | `TitanEmbedder`, `CohereEmbedder` |
+| `LanguageModel` | `ScriptedModel`, `ExtractiveModel` | `BedrockLanguageModel` |
+| `ChunkStore` | `InMemoryChunkStore` | `OpenSearchChunkStore` |
+| `SourceConnector` | `FileSystemSource` | — |
+| `IdentityResolver` | `StaticIdentityResolver` | — |
 
-Each ingest stage is cached under its own key
-(`content_hash + stage_config_hash`), so swapping the embedding model re-runs
-only embedding, and editing one document reprocesses only that document.
+## Honest limitations
 
-**Diagrams: [suresh-uta.github.io/warrant](https://suresh-uta.github.io/warrant/)** — system
-overview, the access rule, pre-filter vs post-filter, write-path ordering, and
-the AWS deployment.
-
-Full design in prose: [`docs/architecture.md`](docs/architecture.md).
-Decisions and their rejected alternatives: [`docs/decisions/`](docs/decisions/).
+- **No eval harness yet.** Which means no measured recall, and two open
+  questions that should not be settled by argument: whether Titan or Cohere
+  embeddings retrieve better, and where a relevance threshold belongs.
+- **No relevance floor.** A caller searching for something unrelated still gets
+  their own documents back, because something always ranks first.
+- **PDF tables are detected by whitespace.** Good enough for aligned columns,
+  blind to single-space separation. Table-heavy PDFs need a layout-aware
+  extractor; `parsing/pdf.py` says so at the top.
+- **`StaticIdentityResolver` is not for production.** In-memory shared secrets,
+  no expiry, no revocation.
+- **`InMemoryChunkStore` is a linear scan.** Correct, and not a corpus store.
 
 ## Roadmap
 
-**v0.1 — a working, honest core**
-- [x] Authorization policy + red-team probes
-- [ ] Structure-preserving parsing (PDF, DOCX, Markdown); tables stay atomic
-- [ ] Structure-aware chunking that respects section boundaries
-- [ ] Hybrid keyword + vector retrieval with pre-filtered ACLs on both legs
-- [ ] Cited answers
-- [ ] `warrant eval` harness, permission probes included
+- [ ] Eval harness — recall per permission tier, and the two questions above
+- [ ] Postgres/pgvector store
+- [ ] Zero-downtime reindex: build alongside, evaluate, swap the alias
+- [ ] Reranking between retrieval and answering
 
-**v0.2 — quality**
-- [ ] Contextual enrichment (per-chunk context, cached per document)
-- [ ] Reranking — retrieve ~100, keep the best ~10
-- [ ] Staleness disclosure from document metadata
+## Documentation
 
-**v0.3 — operations**
-- [ ] Incremental reprocessing; only changed documents and affected stages
-- [ ] Zero-downtime reindex via alias swap, gated on eval results
-- [ ] Source reconciliation so deletions actually disappear
-- [ ] Bounded multi-hop retrieval loop
+- [`docs/problems.md`](docs/problems.md) — why this exists
+- [`docs/architecture.md`](docs/architecture.md) — the design in prose
+- [`docs/decisions/`](docs/decisions/) — decisions, and the alternatives rejected
+- [Diagrams](https://suresh-uta.github.io/warrant/) — system, access rule,
+  pre-filter vs post-filter, write-path ordering, AWS deployment
 
 ## Contributing
 
-Read [`CONTRIBUTING.md`](CONTRIBUTING.md) first — there are two hard mandates
-(no organization-specific vocabulary; authorization stays non-pluggable), both
+Read [`CONTRIBUTING.md`](CONTRIBUTING.md) first — two hard mandates (no
+organization-specific vocabulary; authorization stays non-pluggable), both
 enforced in CI.
 
 ## License
