@@ -172,9 +172,9 @@ def test_parser_is_found_by_extension_and_media_type():
 
 
 def test_an_unsupported_format_raises_rather_than_guessing():
-    """Treating a PDF as text would index the noise of its own container."""
+    """Treating a spreadsheet as text would index the noise of its container."""
     with pytest.raises(ParseError, match="no parser"):
-        parser_for(extension=".pdf")
+        parser_for(extension=".xlsx")
 
 
 # --- end to end ------------------------------------------------------------

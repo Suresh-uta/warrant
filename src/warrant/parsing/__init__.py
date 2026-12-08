@@ -1,16 +1,18 @@
 """Parsing: raw bytes in, structured ``Block`` objects out.
 
-See ``base.py`` for the contract every parser honours. Markdown and DOCX are
-implemented; PDF follows, and is the hard one.
+See ``base.py`` for the contract every parser honours. Markdown, DOCX and PDF are
+implemented. PDF infers structure rather than reading it; its limits are
+stated at the top of ``pdf.py``.
 """
 
 from ..documents import Block
 from .base import HeadingStack, ParseError, Parser
 from .docx import DocxParser
 from .markdown import MarkdownParser
+from .pdf import PdfParser
 
 #: Registered parsers, tried in order.
-PARSERS: tuple[Parser, ...] = (MarkdownParser(), DocxParser())
+PARSERS: tuple[Parser, ...] = (MarkdownParser(), DocxParser(), PdfParser())
 
 
 def parser_for(
