@@ -50,7 +50,10 @@ def store_with(*chunks, activate=True) -> InMemoryChunkStore:
 
 def search(store, principal, query="who approves a refund", limit=100):
     return store.search(
-        principal=principal, query_vector=EMBEDDER.embed_query(query), limit=limit
+        principal=principal,
+        query=query,
+        query_vector=EMBEDDER.embed_query(query),
+        limit=limit,
     )
 
 
@@ -241,3 +244,57 @@ def test_search_returns_exactly_what_the_policy_allows(
     policy_allows = authorize(principal, acl).allowed
     found = len(search(store, principal)) == 1
     assert found == policy_allows
+
+
+# --- the two legs are independently load-bearing --------------------------
+
+
+def test_the_keyword_leg_finds_what_the_vector_leg_missed():
+    """A deliberately useless query vector; BM25 must still surface the chunk.
+
+    This is the ERR-4012 case. With a real semantic embedder the vector leg
+    often has no opinion about an exact identifier, and the keyword leg is
+    the only thing that retrieves it.
+    """
+    store = store_with(
+        chunk(chunk_id="target", text="Error ERR-4012 means the card was declined."),
+        chunk(chunk_id="noise", text="Shipping usually takes three days."),
+    )
+    hits = store.search(
+        principal=caller(),
+        query="what does ERR-4012 mean",
+        query_vector=EMBEDDER.embed_query("completely unrelated xyzzy plugh"),
+        limit=5,
+    )
+    assert hits[0].chunk.chunk_id == "target"
+
+
+def test_the_vector_leg_finds_what_the_keyword_leg_missed():
+    """A query sharing no words with any chunk; the vector leg carries it."""
+    store = store_with(
+        chunk(chunk_id="target", text="Refunds over 500 require manager approval."),
+        chunk(chunk_id="noise", text="Shipping usually takes three days."),
+    )
+    hits = store.search(
+        principal=caller(),
+        query="zzz qqq vvv",  # matches nothing lexically
+        query_vector=EMBEDDER.embed_query("refunds over 500 manager approval"),
+        limit=5,
+    )
+    assert hits[0].chunk.chunk_id == "target"
+
+
+def test_both_legs_are_filtered_not_just_one():
+    """A chunk the caller may not see must be invisible to keyword and vector.
+
+    The failure this guards against is a leg added later that reaches into
+    storage directly instead of consuming the permitted candidates.
+    """
+    store = store_with(chunk(chunk_id="secret", groups=("executive",)))
+    hits = store.search(
+        principal=caller(groups=("finance",)),
+        query="refunds manager approval over 500",  # strong keyword match
+        query_vector=EMBEDDER.embed_query("refunds manager approval over 500"),
+        limit=5,
+    )
+    assert hits == []

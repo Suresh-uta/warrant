@@ -98,10 +98,20 @@ class ChunkStore(ABC):
         self,
         *,
         principal: Principal,
+        query: str,
         query_vector: Vector,
         limit: int = 100,
     ) -> list[SearchHit]:
         """Find the chunks this caller may see, best first.
+
+        Hybrid: a keyword leg over ``query`` and a vector leg over
+        ``query_vector``, combined by rank fusion. Both are needed because
+        each fails where the other works — semantic similarity is poor at
+        exact identifiers, and keyword matching is blind to paraphrase.
+
+        The caller supplies both forms of the query. The store deliberately
+        knows nothing about embedding models, so it cannot produce the vector
+        itself.
 
         The filter is applied inside the query, before scoring — never to the
         results. Post-filtering would leave a restricted caller with far fewer

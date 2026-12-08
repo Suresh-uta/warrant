@@ -23,6 +23,7 @@ from ..authz import DocumentACL, Principal, acl_filter_for, admits
 from ..documents import Chunk, ChunkState
 from ..embedding import Vector, cosine
 from .base import ChunkStore, SearchHit
+from .ranking import bm25_scores, fuse, rank
 
 
 class InMemoryChunkStore(ChunkStore):
@@ -116,14 +117,31 @@ class InMemoryChunkStore(ChunkStore):
         self,
         *,
         principal: Principal,
+        query: str,
         query_vector: Vector,
         limit: int = 100,
     ) -> list[SearchHit]:
+        # One gate, consumed once. Both legs score this same list, so there
+        # is no arrangement of this method in which one of them sees a chunk
+        # the other may not.
+        candidates = list(self._permitted(principal))
+        if not candidates:
+            return []
+
+        keyword = bm25_scores(
+            query, {chunk.chunk_id: chunk.searchable_text for chunk in candidates}
+        )
+        vector = {
+            chunk.chunk_id: cosine(query_vector, self._vectors[chunk.chunk_id])
+            for chunk in candidates
+        }
+
+        fused = fuse(rank(keyword), rank(vector))
+
+        by_id = {chunk.chunk_id: chunk for chunk in candidates}
         hits = [
-            SearchHit(
-                chunk=chunk, score=cosine(query_vector, self._vectors[chunk.chunk_id])
-            )
-            for chunk in self._permitted(principal)
+            SearchHit(chunk=by_id[chunk_id], score=score)
+            for chunk_id, score in fused.items()
         ]
         # Ties broken by chunk_id so results are stable across runs; an
         # unstable order makes an eval suite's numbers move on their own.
