@@ -32,7 +32,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
 from ..authz import DocumentACL, Principal
-from ..documents import Chunk
+from ..documents import Chunk, Document
 from ..embedding import Vector
 
 
@@ -119,6 +119,28 @@ class ChunkStore(ABC):
         proportion to how restricted they are.
 
         Only ``ACTIVE`` chunks are ever returned.
+        """
+
+    @abstractmethod
+    def put_document(self, document: Document) -> None:
+        """Record a document's metadata: title, dates, source, hashes.
+
+        Chunks carry a copy of the *access rule* because the search filter
+        has to be an index predicate. Title and expiry are different — they
+        are read after retrieval, for a handful of chunks, so a lookup is
+        cheap and denormalising them onto every chunk would mean re-stamping
+        the whole document to correct a title.
+        """
+
+    @abstractmethod
+    def get_document(
+        self, document_id: str, *, principal: Principal
+    ) -> Document | None:
+        """Metadata for one document, if this caller may see it.
+
+        Checked against the document's own rule even though it returns no
+        content. A title is not nothing: knowing that a document called
+        "Executive Compensation Review" exists is itself disclosure.
         """
 
     @abstractmethod

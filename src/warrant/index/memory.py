@@ -20,7 +20,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import replace
 
 from ..authz import DocumentACL, Principal, acl_filter_for, admits
-from ..documents import Chunk, ChunkState
+from ..documents import Chunk, ChunkState, Document
 from ..embedding import Vector, cosine
 from .base import ChunkStore, SearchHit
 from .ranking import bm25_scores, fuse, rank
@@ -35,6 +35,7 @@ class InMemoryChunkStore(ChunkStore):
         #: document_id -> its chunk ids, so document-scoped operations do not
         #: have to scan everything.
         self._by_document: dict[str, set[str]] = {}
+        self._documents: dict[str, Document] = {}
 
     def __len__(self) -> int:
         return len(self._chunks)
@@ -56,7 +57,7 @@ class InMemoryChunkStore(ChunkStore):
         activated = 0
         for chunk_id in self._by_document.get(document_id, set()):
             chunk = self._chunks[chunk_id]
-            if chunk.document_version == version and chunk.state is ChunkState.PENDING:
+            if chunk.document_version == version and chunk.state == ChunkState.PENDING:
                 self._chunks[chunk_id] = replace(chunk, state=ChunkState.ACTIVE)
                 activated += 1
         return activated
@@ -108,7 +109,12 @@ class InMemoryChunkStore(ChunkStore):
         """
         acl_filter = acl_filter_for(principal)
         for chunk in self._chunks.values():
-            if chunk.state is not ChunkState.ACTIVE:
+            # == rather than `is`: a StrEnum member and the plain string
+            # it serializes to are equal but not identical, and an
+            # adapter reading rows back from a database hands us the
+            # string. Identity would make those chunks silently
+            # invisible — safe, but a debugging nightmare.
+            if chunk.state != ChunkState.ACTIVE:
                 continue
             if admits(acl_filter, chunk.acl):
                 yield chunk
@@ -148,9 +154,22 @@ class InMemoryChunkStore(ChunkStore):
         hits.sort(key=lambda hit: (-hit.score, hit.chunk.chunk_id))
         return hits[:limit]
 
+    def put_document(self, document: Document) -> None:
+        self._documents[document.document_id] = document
+
+    def get_document(
+        self, document_id: str, *, principal: Principal
+    ) -> Document | None:
+        document = self._documents.get(document_id)
+        if document is None:
+            return None
+        if not admits(acl_filter_for(principal), document.acl):
+            return None
+        return document
+
     def get(self, chunk_id: str, *, principal: Principal) -> Chunk | None:
         chunk = self._chunks.get(chunk_id)
-        if chunk is None or chunk.state is not ChunkState.ACTIVE:
+        if chunk is None or chunk.state != ChunkState.ACTIVE:
             return None
         if not admits(acl_filter_for(principal), chunk.acl):
             return None  # indistinguishable from absent, on purpose
