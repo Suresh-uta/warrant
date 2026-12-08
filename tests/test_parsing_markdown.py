@@ -41,6 +41,18 @@ def test_returning_to_a_shallower_level_truncates_the_path():
     assert blocks[-1].heading_path == ("B",)
 
 
+def test_sibling_headings_do_not_nest_when_there_is_no_top_level():
+    """Regression: a document starting at ## had its second ## nest under
+    the first, because the heading stack was indexed by push order while
+    being truncated by heading level. Those agree only for documents that
+    start at # and never skip a level."""
+    blocks = parse("## Approval limits\n\ntext A\n\n## Exceptions\n\ntext B\n")
+    paragraphs = [b for b in blocks if b.type is BlockType.PARAGRAPH]
+
+    assert paragraphs[0].heading_path == ("Approval limits",)
+    assert paragraphs[1].heading_path == ("Exceptions",)  # sibling, not child
+
+
 def test_a_skipped_heading_level_does_not_leave_a_stale_ancestor():
     """An h3 directly under an h1 is common in real documents."""
     blocks = parse("# A\n\n### Deep\n\ntext\n")

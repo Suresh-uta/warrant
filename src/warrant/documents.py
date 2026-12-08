@@ -279,7 +279,27 @@ class Chunk:
         return " ".join(parts) if parts else self.chunk_id
 
 
-def chunks_for(document: Document, chunks: list[Chunk]) -> list[Chunk]:
+@dataclass(frozen=True)
+class ChunkDraft:
+    """A chunk's content, before it knows which document it belongs to.
+
+    A chunker works out *where the boundaries go* — that is a question about
+    text and structure, answerable without knowing the document's id, version,
+    or access rule. Those are stamped on afterwards by ``chunks_for``.
+
+    Separating the two keeps the chunker from having to invent placeholder ids
+    it does not own, and keeps the ACL copy in exactly one place.
+    """
+
+    text: str
+    heading_path: tuple[str, ...] = ()
+    page_start: int | None = None
+    page_end: int | None = None
+    block_ids: tuple[str, ...] = field(default_factory=tuple)
+    context: str | None = None
+
+
+def chunks_for(document: Document, chunks: list[ChunkDraft]) -> list[Chunk]:
     """Stamp a document's identity and access rule onto its chunks.
 
     Centralized so that copying the ACL onto chunks happens in exactly one
