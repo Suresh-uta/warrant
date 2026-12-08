@@ -47,7 +47,7 @@ class GroupHierarchy:
     ``finance-treasury``, and a document restricted to that team stays
     restricted — including from people above it on the org chart.
 
-    That is the org-structure form of "clearance is not a master key". If
+    That is the organizational form of "clearance is not a master key". If
     someone senior should see a sub-team's documents, that is expressed by
     adding a group to the document's rule, which leaves a trace an auditor
     can find, rather than by implication.

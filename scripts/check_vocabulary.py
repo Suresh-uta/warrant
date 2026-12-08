@@ -128,7 +128,13 @@ def load_denylist() -> list[str]:
 def tracked_files() -> list[str]:
     try:
         out = subprocess.run(
-            ["git", "ls-files"],
+            # --others --exclude-standard adds files that are not committed
+            # yet but are not ignored either. Without them this scanned only
+            # tracked files, so a brand-new file passed the pre-commit check
+            # and reached history unexamined — which is precisely the case
+            # the check exists for, since a new file is the likeliest place
+            # for an unreviewed term to appear.
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
