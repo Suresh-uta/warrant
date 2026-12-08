@@ -150,7 +150,12 @@ class InMemoryChunkStore(ChunkStore):
 
         by_id = {chunk.chunk_id: chunk for chunk in candidates}
         hits = [
-            SearchHit(chunk=by_id[chunk_id], score=score)
+            SearchHit(
+                chunk=by_id[chunk_id],
+                score=score,
+                keyword_score=keyword.get(chunk_id),
+                vector_score=vector.get(chunk_id),
+            )
             for chunk_id, score in fused.items()
         ]
         # Ties broken by chunk_id so results are stable across runs; an

@@ -298,3 +298,24 @@ def test_both_legs_are_filtered_not_just_one():
         limit=5,
     )
     assert hits == []
+
+
+def test_hits_carry_each_legs_score_as_well_as_the_fused_one():
+    """The fused score says nothing about match quality; the legs do."""
+    store = store_with(
+        chunk(chunk_id="match", text="Refunds over 500 require manager approval."),
+        chunk(chunk_id="other", text="Shipping takes three days."),
+    )
+    hits = store.search(
+        principal=caller(),
+        query="refund approval",
+        query_vector=EMBEDDER.embed_query("refund approval"),
+        limit=5,
+    )
+    best = hits[0]
+    assert best.chunk.chunk_id == "match"
+    assert best.keyword_score is not None and best.keyword_score > 0
+    assert best.vector_score is not None
+    # Nothing shared a term with "refund approval" in the other chunk.
+    worst = next(h for h in hits if h.chunk.chunk_id == "other")
+    assert worst.keyword_score is None

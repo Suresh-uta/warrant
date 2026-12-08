@@ -38,10 +38,26 @@ from ..embedding import Vector
 
 @dataclass(frozen=True)
 class SearchHit:
-    """One result: the chunk, and how well it matched."""
+    """One result, with the fused score and each leg's contribution.
+
+    The per-leg scores are kept because the fused score carries no
+    information about *how good* a match is. Reciprocal rank fusion uses
+    positions, so a chunk ranked first by both legs always scores the same
+    whether it was a perfect match or merely the least bad of three bad
+    options. Only the leg scores can tell those apart.
+
+    That matters for a gap worth naming: **there is no relevance floor.** A
+    query unrelated to anything a caller can see still returns their
+    documents, best-first, because something always ranks first. Choosing a
+    threshold needs calibration against a real corpus and a real embedding
+    model, which is what the eval harness is for — picking a number now
+    would be exactly the kind of change this project says it does not ship.
+    """
 
     chunk: Chunk
     score: float
+    keyword_score: float | None = None
+    vector_score: float | None = None
 
 
 class ChunkStore(ABC):
