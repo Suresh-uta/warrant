@@ -1,15 +1,16 @@
 """Parsing: raw bytes in, structured ``Block`` objects out.
 
-See ``base.py`` for the contract every parser honours. Only Markdown is
-implemented so far; DOCX and PDF follow, in that order of difficulty.
+See ``base.py`` for the contract every parser honours. Markdown and DOCX are
+implemented; PDF follows, and is the hard one.
 """
 
 from ..documents import Block
-from .base import ParseError, Parser
+from .base import HeadingStack, ParseError, Parser
+from .docx import DocxParser
 from .markdown import MarkdownParser
 
 #: Registered parsers, tried in order.
-PARSERS: tuple[Parser, ...] = (MarkdownParser(),)
+PARSERS: tuple[Parser, ...] = (MarkdownParser(), DocxParser())
 
 
 def parser_for(
@@ -36,8 +37,11 @@ def parser_for(
 __all__ = [
     "PARSERS",
     "Block",
+    "DocxParser",
+    "HeadingStack",
     "MarkdownParser",
     "ParseError",
     "Parser",
+    "PdfParser",
     "parser_for",
 ]

@@ -23,7 +23,7 @@ size of this file.
 import re
 
 from ..documents import Block, BlockType
-from .base import Parser
+from .base import HeadingStack, Parser
 
 #: ``## Heading`` — one to six hashes, a space, then the text.
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
@@ -58,24 +58,18 @@ class _Scanner:
     def __init__(self, text: str) -> None:
         self.lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         self.blocks: list[Block] = []
-        #: Open headings as ``(level, title)``, outermost first.
-        #:
-        #: The level is stored rather than inferred from position because the
-        #: two disagree the moment a document does anything irregular. A file
-        #: that starts at ``##`` with no ``#``, or jumps from ``#`` to ``###``,
-        #: has a stack shorter than its deepest level — so "drop everything
-        #: at or below this level" is only answerable if the levels are kept.
-        self.heading_stack: list[tuple[int, str]] = []
+        self.headings = HeadingStack()
         self.index = 0
-
-    @property
-    def heading_path(self) -> tuple[str, ...]:
-        """The titles of the currently open headings, outermost first."""
-        return tuple(title for _, title in self.heading_stack)
 
     # -- emitting ----------------------------------------------------------
 
     def emit(self, block_type: BlockType, lines: list[str]) -> None:
+        """Append a block at the current heading path."""
+        self._emit_with(block_type, lines, self.headings.path)
+
+    def _emit_with(
+        self, block_type: BlockType, lines: list[str], heading_path: tuple[str, ...]
+    ) -> None:
         """Append a block, unless it is empty after trimming."""
         text = "\n".join(lines).strip()
         if not text:
@@ -87,7 +81,7 @@ class _Scanner:
                 type=block_type,
                 text=text,
                 order=order,
-                heading_path=self.heading_path,
+                heading_path=heading_path,
                 page=None,  # Markdown has no pages
             )
         )
@@ -126,14 +120,8 @@ class _Scanner:
         assert match is not None  # guarded by the caller
         level, title = len(match.group(1)), match.group(2)
 
-        # Close every heading at or below this level — a sibling or shallower
-        # heading ends them. What remains is this heading's ancestry, which is
-        # what the heading block itself carries.
-        while self.heading_stack and self.heading_stack[-1][0] >= level:
-            self.heading_stack.pop()
-
-        self.emit(BlockType.HEADING, [title])
-        self.heading_stack.append((level, title))
+        ancestors = self.headings.enter(level, title)
+        self._emit_with(BlockType.HEADING, [title], ancestors)
         self.index += 1
 
     def take_fenced_code(self) -> None:

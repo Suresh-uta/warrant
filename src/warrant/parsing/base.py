@@ -26,6 +26,7 @@ reword anything it keeps.
 """
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
 
 from ..documents import Block
 
@@ -69,3 +70,38 @@ class Parser(ABC):
         if media_type and media_type.split(";")[0].strip().lower() in self.media_types:
             return True
         return bool(extension and extension.lower() in self.extensions)
+
+
+@dataclass
+class HeadingStack:
+    """Tracks which headings are open, so every block knows its ancestry.
+
+    Shared by every parser because getting it wrong is subtle and the bug is
+    quiet. The stack stores ``(level, title)`` pairs rather than titles alone:
+    position and heading level only agree in a document that starts at the
+    top level and never skips one. A file beginning at ``##``, or jumping from
+    ``#`` to ``###``, has a stack shorter than its deepest level — and
+    truncating by position there silently files a heading under its own
+    sibling.
+    """
+
+    _open: list[tuple[int, str]] = field(default_factory=list)
+
+    @property
+    def path(self) -> tuple[str, ...]:
+        """Titles of the currently open headings, outermost first."""
+        return tuple(title for _, title in self._open)
+
+    def enter(self, level: int, title: str) -> tuple[str, ...]:
+        """Open a heading. Returns the ancestors it sits under.
+
+        A heading carries its *ancestors*, not itself — "Approval limits"
+        under "Refunds" has path ``("Refunds",)`` — while blocks that follow
+        it carry both. So the ancestry is captured after closing siblings and
+        before this heading is pushed.
+        """
+        while self._open and self._open[-1][0] >= level:
+            self._open.pop()
+        ancestors = self.path
+        self._open.append((level, title))
+        return ancestors
