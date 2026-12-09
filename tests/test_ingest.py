@@ -209,3 +209,72 @@ def test_a_document_with_no_groups_indexes_but_is_invisible(setup):
     assert all(
         h.chunk.document_id != result.document_id for h in search(store, everyone)
     )
+
+
+# --- metadata that changes while the content does not ----------------------
+#
+# front matter is stripped before hashing, so the content hash covers the
+# body alone. A retitled document therefore looks byte-identical, and before
+# this the new title was discarded in silence. A .meta sidecar beside a PDF
+# is the same situation arriving by a different route.
+
+
+def retitle(tmp_path, title, groups="finance"):
+    (tmp_path / "refunds.md").write_text(
+        REFUNDS.replace("title: Refund Policy", f"title: {title}").replace(
+            "allowed_groups: [finance]", f"allowed_groups: [{groups}]"
+        )
+    )
+
+
+def test_a_new_title_is_applied_without_reprocessing(setup):
+    tmp_path, store, pipeline = setup
+    first = pipeline.ingest("file://refunds.md")
+
+    retitle(tmp_path, "Customer Refund Policy")
+    result = pipeline.ingest("file://refunds.md")
+
+    assert result.outcome is Outcome.METADATA_UPDATED
+    # Same version: the body never changed, so nothing was re-embedded.
+    assert result.version == first.version
+    document = store.get_document(result.document_id, principal=ANALYST)
+    assert document.title == "Customer Refund Policy"
+
+
+def test_a_title_change_alongside_a_rule_change_is_not_lost(setup):
+    """The rule is the more serious change and names the outcome, but the
+    title must still survive the trip."""
+    tmp_path, store, pipeline = setup
+    pipeline.ingest("file://refunds.md")
+
+    retitle(tmp_path, "Customer Refund Policy", groups="legal")
+    result = pipeline.ingest("file://refunds.md")
+
+    assert result.outcome is Outcome.ACL_UPDATED
+    legal = Principal.build("c@example.test", groups=["legal"], clearance=5)
+    document = store.get_document(result.document_id, principal=legal)
+    assert document.title == "Customer Refund Policy"
+    assert document.acl.allowed_groups == frozenset({"legal"})
+
+
+def test_an_untouched_document_is_still_unchanged(setup):
+    """The no-op path must stay a no-op; comparing metadata must not make
+    every re-ingest look like an update."""
+    _, _, pipeline = setup
+    pipeline.ingest("file://refunds.md")
+    assert pipeline.ingest("file://refunds.md").outcome is Outcome.UNCHANGED
+
+
+def test_a_retitled_document_keeps_its_chunks_searchable(setup):
+    tmp_path, store, pipeline = setup
+    pipeline.ingest("file://refunds.md")
+    retitle(tmp_path, "Customer Refund Policy")
+    pipeline.ingest("file://refunds.md")
+
+    hits = search(store, ANALYST)
+    assert hits, "a metadata update must not disturb the index"
+    assert (
+        hits[0]
+        .chunk.citation("Customer Refund Policy")
+        .startswith("Customer Refund Policy")
+    )

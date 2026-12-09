@@ -21,6 +21,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 from ..authz import DocumentACL, Principal, acl_filter_for, admits
 from ..documents import Chunk, ChunkState, Document
@@ -234,7 +235,7 @@ class InMemoryChunkStore(ChunkStore):
         return store
 
 
-def _chunk_to_dict(chunk: Chunk) -> dict:
+def _chunk_to_dict(chunk: Chunk) -> dict[str, Any]:
     return {
         "chunk_id": chunk.chunk_id,
         "document_id": chunk.document_id,
@@ -252,7 +253,7 @@ def _chunk_to_dict(chunk: Chunk) -> dict:
     }
 
 
-def _chunk_from_dict(record: dict) -> Chunk:
+def _chunk_from_dict(record: dict[str, Any]) -> Chunk:
     return Chunk(
         chunk_id=record["chunk_id"],
         document_id=record["document_id"],
@@ -270,7 +271,7 @@ def _chunk_from_dict(record: dict) -> Chunk:
     )
 
 
-def _document_to_dict(document: Document) -> dict:
+def _document_to_dict(document: Document) -> dict[str, Any]:
     return {
         "document_id": document.document_id,
         "version": document.version,
@@ -287,7 +288,7 @@ def _document_to_dict(document: Document) -> dict:
     }
 
 
-def _document_from_dict(record: dict) -> Document:
+def _document_from_dict(record: dict[str, Any]) -> Document:
     return Document(
         document_id=record["document_id"],
         version=record["version"],

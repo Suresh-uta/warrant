@@ -128,6 +128,7 @@ class PdfParser(Parser):
 
     media_types = frozenset({"application/pdf"})
     extensions = frozenset({".pdf"})
+    binary = True
 
     def parse(self, data: bytes, *, source_uri: str | None = None) -> list[Block]:
         try:

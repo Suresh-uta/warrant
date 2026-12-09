@@ -154,3 +154,99 @@ def test_the_root_must_be_a_directory(tmp_path):
     target.write_text("x")
     with pytest.raises(SourceError, match="not a directory"):
         FileSystemSource(target)
+
+
+# --- binary documents ------------------------------------------------------
+#
+# These exist because the DOCX and PDF parsers were committed, with passing
+# unit tests, while this connector still offered only Markdown — so neither
+# could ever be reached from a folder. Caught by running the CLI, not by a
+# test, which is why the tests are here now.
+
+
+def test_the_connector_offers_every_registered_parsers_extensions():
+    """A hand-maintained second list is what drifted in the first place."""
+    from warrant.parsing import PARSERS
+    from warrant.sources.filesystem import KNOWN_EXTENSIONS
+
+    for parser in PARSERS:
+        for extension in parser.extensions:
+            assert extension in KNOWN_EXTENSIONS, (
+                f"{type(parser).__name__} handles {extension} but the "
+                f"filesystem connector will never list it"
+            )
+
+
+def test_a_binary_document_is_listed(tmp_path):
+    (tmp_path / "handbook.pdf").write_bytes(b"%PDF-1.7\nnot really\n")
+    refs = list(FileSystemSource(tmp_path).list())
+    assert [r.uri for r in refs] == ["file://handbook.pdf"]
+
+
+def test_a_binary_document_is_fetched_as_bytes_not_mangled_text(tmp_path):
+    """read_text(errors="replace") does not fail on a DOCX — it silently
+    returns something that is no longer the file."""
+    original = b"PK\x03\x04\x14\x00\x00\x00\x08\x00\xff\xfe\xfd binary"
+    (tmp_path / "policy.docx").write_bytes(original)
+
+    fetched = FileSystemSource(tmp_path).fetch("file://policy.docx")
+    assert fetched.data == original
+
+
+def test_a_sidecar_supplies_the_access_rule_for_a_binary_document(tmp_path):
+    (tmp_path / "handbook.pdf").write_bytes(b"%PDF-1.7\n")
+    (tmp_path / "handbook.pdf.meta").write_text(
+        "title: Engineering Handbook\n"
+        "allowed_groups: [engineering, legal]\n"
+        "min_clearance: 4\n"
+    )
+    fetched = FileSystemSource(tmp_path).fetch("file://handbook.pdf")
+
+    assert fetched.title == "Engineering Handbook"
+    assert fetched.acl.allowed_groups == frozenset({"engineering", "legal"})
+    assert fetched.acl.min_clearance == 4
+
+
+def test_a_binary_document_with_no_sidecar_is_denied_to_everyone(tmp_path):
+    (tmp_path / "handbook.pdf").write_bytes(b"%PDF-1.7\n")
+    fetched = FileSystemSource(tmp_path).fetch("file://handbook.pdf")
+    assert fetched.acl.allowed_groups == frozenset()
+
+
+def test_a_sidecar_is_not_itself_a_document(tmp_path):
+    (tmp_path / "handbook.pdf").write_bytes(b"%PDF-1.7\n")
+    (tmp_path / "handbook.pdf.meta").write_text("allowed_groups: [legal]\n")
+    refs = list(FileSystemSource(tmp_path).list())
+    assert [r.uri for r in refs] == ["file://handbook.pdf"]
+
+
+# --- nothing disappears quietly -------------------------------------------
+
+
+def test_an_unparseable_file_is_recorded_as_ignored(tmp_path):
+    (tmp_path / "notes.md").write_text("---\nallowed_groups: [legal]\n---\n\ntext\n")
+    (tmp_path / "budget.xlsx").write_bytes(b"PK\x03\x04")
+
+    source = FileSystemSource(tmp_path)
+    uris = [r.uri for r in source.list()]
+
+    assert uris == ["file://notes.md"]
+    assert [p.name for p in source.ignored] == ["budget.xlsx"]
+
+
+def test_sidecars_and_dotfiles_are_not_reported_as_missing_documents(tmp_path):
+    (tmp_path / "a.pdf").write_bytes(b"%PDF-1.7\n")
+    (tmp_path / "a.pdf.meta").write_text("allowed_groups: [legal]\n")
+    (tmp_path / ".DS_Store").write_bytes(b"\x00")
+
+    source = FileSystemSource(tmp_path)
+    list(source.list())
+    assert source.ignored == []
+
+
+def test_the_ignored_list_resets_between_scans(tmp_path):
+    (tmp_path / "budget.xlsx").write_bytes(b"PK")
+    source = FileSystemSource(tmp_path)
+    list(source.list())
+    list(source.list())
+    assert len(source.ignored) == 1

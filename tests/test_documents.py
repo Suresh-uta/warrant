@@ -218,3 +218,10 @@ def test_a_section_path_that_does_not_start_with_the_title_is_untouched():
     assert chunk.citation("Refund Policy") == (
         "Refund Policy § Refunds > Approval limits"
     )
+
+
+def test_a_locator_without_a_title_does_not_open_with_a_section_mark():
+    """The mark separates a title from a path; with no title it reads as if
+    something went missing."""
+    chunk = a_chunk(heading_path=("Refunds", "Approval limits"))
+    assert chunk.citation() == "Refunds > Approval limits"

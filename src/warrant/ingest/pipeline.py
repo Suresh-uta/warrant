@@ -48,6 +48,7 @@ class Outcome(StrEnum):
     INDEXED = "indexed"
     UNCHANGED = "unchanged"
     ACL_UPDATED = "acl_updated"
+    METADATA_UPDATED = "metadata_updated"
     DELETED = "deleted"
     FAILED = "failed"
 
@@ -123,6 +124,26 @@ class IngestPipeline:
         content_changed = existing is None or existing.content_hash != content_hash
         config_changed = existing is not None and existing.config_hash != config_hash
 
+        # Metadata is compared field by field rather than hashed. Content and
+        # config earn a hash because one is large and the other is derived;
+        # these four are small and already on the record, so an exact
+        # comparison is cheaper to reason about than another hash to keep in
+        # step.
+        #
+        # It has to be compared at all because metadata can change while the
+        # content does not. Editing Markdown front matter rewrites the file,
+        # so the content hash catches it; a sidecar beside a PDF does not
+        # touch the PDF, and before this the new title was simply discarded.
+        metadata = {
+            "title": fetched.title,
+            "effective_date": fetched.effective_date,
+            "expiry_date": fetched.expiry_date,
+            "last_verified": fetched.last_verified,
+        }
+        metadata_changed = existing is not None and any(
+            getattr(existing, field) != value for field, value in metadata.items()
+        )
+
         # 1. The rule first, always, and before deciding whether to stop.
         #    Applied to pending chunks as well as active ones, so a half
         #    finished update cannot activate the old permissions later.
@@ -132,21 +153,17 @@ class IngestPipeline:
         # 2. Nothing else to do? Record the new rule and stop. This is the
         #    path most events take.
         if not (content_changed or config_changed):
-            if acl_changed:
+            if acl_changed or metadata_changed:
                 assert existing is not None
                 self.store.put_document(
-                    Document(
-                        **{
-                            **existing.__dict__,
-                            "acl": fetched.acl,
-                            "expiry_date": fetched.expiry_date,
-                            "last_verified": fetched.last_verified,
-                        }
-                    )
+                    Document(**{**existing.__dict__, "acl": fetched.acl, **metadata})
                 )
-                return IngestResult(
-                    document_id, uri, Outcome.ACL_UPDATED, existing.version
+                # The rule changing is the more serious of the two, so it
+                # names the outcome when both did.
+                outcome = (
+                    Outcome.ACL_UPDATED if acl_changed else Outcome.METADATA_UPDATED
                 )
+                return IngestResult(document_id, uri, outcome, existing.version)
             return IngestResult(document_id, uri, Outcome.UNCHANGED, existing.version)
 
         # 3. Content work. A new version, so the old one stays searchable

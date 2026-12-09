@@ -200,3 +200,58 @@ def test_the_result_limit_is_capped(client):
         "/v1/search", json={"query": "x", "limit": 10_000}, headers=auth("tok-analyst")
     )
     assert response.status_code == 422
+
+
+# --- one locator format, every route ---------------------------------------
+
+
+def test_search_and_answer_agree_on_a_chunks_locator(client):
+    """They disagreed: /v1/answer passed the document title to citation()
+    and the other routes did not, so one chunk came back two ways."""
+    http, _ = client
+    headers = auth("tok-analyst")
+
+    answer = http.post(
+        "/v1/answer", json={"question": "who approves refunds"}, headers=headers
+    ).json()
+    search = http.post(
+        "/v1/search", json={"query": "who approves refunds"}, headers=headers
+    ).json()
+
+    by_chunk = {hit["chunk_id"]: hit["locator"] for hit in search["hits"]}
+    assert by_chunk, "expected search hits to compare against"
+    compared = 0
+    for citation in answer["citations"]:
+        if citation["chunk_id"] in by_chunk:
+            assert citation["locator"] == by_chunk[citation["chunk_id"]]
+            compared += 1
+    assert compared, "no overlap, so the formats were never actually compared"
+
+
+def test_a_search_locator_names_the_document(client):
+    """Without the title, a chunk from a document with no headings degrades
+    to a bare chunk id, which is not a citation."""
+    http, _ = client
+    hits = http.post(
+        "/v1/search",
+        json={"query": "who approves refunds"},
+        headers=auth("tok-analyst"),
+    ).json()["hits"]
+
+    assert hits
+    assert all("Refund Policy" in hit["locator"] for hit in hits)
+
+
+def test_one_chunk_route_also_names_the_document(client):
+    http, _ = client
+    hits = http.post(
+        "/v1/search",
+        json={"query": "who approves refunds"},
+        headers=auth("tok-analyst"),
+    ).json()["hits"]
+
+    fetched = http.get(
+        f"/v1/chunks/{hits[0]['chunk_id']}",
+        headers=auth("tok-analyst"),
+    ).json()
+    assert fetched["locator"] == hits[0]["locator"]

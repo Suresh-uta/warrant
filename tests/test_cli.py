@@ -171,3 +171,53 @@ def test_status_shows_the_access_rule_and_names_the_stand_ins(project, capsys):
 def test_a_missing_document_folder_fails_clearly(project):
     with pytest.raises(SystemExit, match="not a directory"):
         run("ingest")
+
+
+# --- nothing disappears quietly -------------------------------------------
+
+
+def test_ingest_names_files_it_could_not_parse(project, capsys):
+    """A document that is simply absent from the corpus, with a clean exit
+    code, is the failure this project exists to prevent arriving by another
+    route."""
+    run("init")
+    (project / DEFAULT_DOCS / "budget.xlsx").write_bytes(b"PK\x03\x04")
+    capsys.readouterr()
+
+    run("ingest")
+    out = capsys.readouterr().out
+    assert "skipped" in out
+    assert "budget.xlsx" in out
+
+
+def test_ingest_names_documents_nobody_can_read(project, capsys):
+    run("init")
+    (project / DEFAULT_DOCS / "orphan.md").write_text("# No access rule\n\ntext\n")
+    capsys.readouterr()
+
+    run("ingest")
+    out = capsys.readouterr().out
+    assert "nobody can read" in out
+    assert "orphan.md" in out
+    assert "allowed_groups" in out
+
+
+def test_a_well_formed_corpus_gets_no_warnings(project, capsys):
+    run("init")
+    capsys.readouterr()
+    run("ingest")
+    out = capsys.readouterr().out
+    assert "nobody can read" not in out
+    assert "skipped" not in out
+
+
+def test_search_shows_the_document_title_and_real_prose(project, capsys):
+    run("init")
+    run("ingest")
+    capsys.readouterr()
+
+    run("search", "approval", "--as", "tok-agent")
+    out = capsys.readouterr().out
+    assert "Refund Policy §" in out  # title present, no stray mark
+    assert not out.lstrip().startswith("§")
+    assert "require manager approval" in out  # prose, not just the heading

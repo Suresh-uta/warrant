@@ -19,9 +19,13 @@ network, and it also means the answers are extractive rather than written.
 import argparse
 import json
 import sys
+from argparse import Namespace
+from collections.abc import Callable
 from pathlib import Path
 
 from .answer import AnswerService
+from .authz import Principal
+from .documents import Chunk
 from .embedding import HashingEmbedder
 from .identity import IdentityError, StaticIdentityResolver, Subject
 from .index import InMemoryChunkStore
@@ -105,26 +109,45 @@ def load_resolver(path: str) -> StaticIdentityResolver:
     )
 
 
-def resolve(args) -> object:
+def resolve(args: Namespace) -> Principal:
     try:
         return load_resolver(args.subjects).resolve(args.token)
     except IdentityError:
         raise SystemExit(f"unknown token: {args.token}") from None
 
 
-def build_pipeline(args) -> tuple[IngestPipeline, InMemoryChunkStore]:
+def build_pipeline(
+    args: Namespace,
+) -> tuple[IngestPipeline, InMemoryChunkStore, FileSystemSource]:
     store = InMemoryChunkStore.load(args.index)
     try:
         source = FileSystemSource(args.docs)
     except SourceError as error:
         raise SystemExit(str(error)) from error
-    return IngestPipeline(source, store, HashingEmbedder()), store
+    return IngestPipeline(source, store, HashingEmbedder()), store, source
+
+
+def report_invisible(store: InMemoryChunkStore) -> None:
+    """Name documents nobody can read.
+
+    Denying a document with no access rule is deliberate, and the argument
+    for it is that an invisible document is recoverable while a public one is
+    not. Recoverable requires someone noticing, so the ingest says which.
+    """
+    hidden = [d for d in store.scan_documents() if not d.acl.allowed_groups]
+    if not hidden:
+        return
+    print(f"\n! {len(hidden)} document(s) nobody can read — no allowed_groups:")
+    for document in sorted(hidden, key=lambda d: d.source_uri):
+        print(f"    {document.source_uri}")
+    print("  Add allowed_groups to the front matter, or to a .meta sidecar")
+    print('  for binary files. Use ["*"] for genuinely public documents.')
 
 
 # -- commands ---------------------------------------------------------------
 
 
-def cmd_init(args) -> int:
+def cmd_init(args: Namespace) -> int:
     """Create a runnable example: two documents and two subjects."""
     docs = Path(args.docs)
     docs.mkdir(parents=True, exist_ok=True)
@@ -156,27 +179,38 @@ def cmd_init(args) -> int:
     return 0
 
 
-def cmd_ingest(args) -> int:
-    pipeline, store = build_pipeline(args)
+def cmd_ingest(args: Namespace) -> int:
+    pipeline, store, source = build_pipeline(args)
     results = pipeline.ingest_all()
     if not results:
         print(f"no documents found in {args.docs}")
+        if source.ignored:
+            print(
+                f"({len(source.ignored)} file(s) skipped, no parser for them: "
+                f"{', '.join(p.name for p in source.ignored)})"
+            )
         return 0
 
     for result in results:
         detail = f" — {result.detail}" if result.detail else ""
         chunks = f" ({result.chunks} chunks)" if result.chunks else ""
-        print(f"{result.outcome.value:12s} {result.uri}{chunks}{detail}")
+        print(f"{result.outcome.value:16s} {result.uri}{chunks}{detail}")
 
     store.save(args.index)
     failed = sum(1 for r in results if r.outcome is Outcome.FAILED)
     print(f"\n{len(results) - failed} ok, {failed} failed -> {args.index}")
+
+    if source.ignored:
+        print(f"\n! {len(source.ignored)} file(s) skipped, no parser for them:")
+        for path in source.ignored:
+            print(f"    {path.name}")
+    report_invisible(store)
     return 1 if failed else 0
 
 
-def cmd_reconcile(args) -> int:
+def cmd_reconcile(args: Namespace) -> int:
     """Remove documents that are gone from the source."""
-    pipeline, store = build_pipeline(args)
+    pipeline, store, _ = build_pipeline(args)
     report = pipeline.reconcile()
     store.save(args.index)
 
@@ -184,12 +218,12 @@ def cmd_reconcile(args) -> int:
         print(f"{report.checked} documents checked, nothing to remove")
     else:
         for uri in report.deleted:
-            print(f"deleted      {uri}")
+            print(f"{'deleted':16s} {uri}")
         print(f"\n{len(report.deleted)} removed -> {args.index}")
     return 0
 
 
-def cmd_status(args) -> int:
+def cmd_status(args: Namespace) -> int:
     store = InMemoryChunkStore.load(args.index)
     documents = list(store.scan_documents())
 
@@ -215,11 +249,12 @@ def cmd_status(args) -> int:
     return 0
 
 
-def cmd_search(args) -> int:
+def cmd_search(args: Namespace) -> int:
     store = InMemoryChunkStore.load(args.index)
     embedder = HashingEmbedder()
+    principal = resolve(args)
     hits = store.search(
-        principal=resolve(args),
+        principal=principal,
         query=args.query,
         query_vector=embedder.embed_query(args.query),
         limit=args.limit,
@@ -228,14 +263,31 @@ def cmd_search(args) -> int:
         print("no results you have access to")
         return 0
 
+    titles = {d.document_id: d.title for d in store.scan_documents()}
     for hit in hits:
-        first = hit.chunk.text.splitlines()[0]
-        print(f"{hit.score:.4f}  {hit.chunk.citation()}")
-        print(f"          {first[:72]}")
+        print(
+            f"{hit.score:.4f}  {hit.chunk.citation(titles.get(hit.chunk.document_id))}"
+        )
+        print(f"          {_snippet(hit.chunk)}")
     return 0
 
 
-def cmd_ask(args) -> int:
+def _snippet(chunk: Chunk, width: int = 72) -> str:
+    """The first line of actual prose.
+
+    A chunk opens with its own heading, which is already in the locator on
+    the line above. Showing it as the preview makes every result look
+    identical.
+    """
+    heading = chunk.heading_path[-1] if chunk.heading_path else None
+    for line in chunk.text.splitlines():
+        line = line.strip()
+        if line and line != heading:
+            return line[:width]
+    return chunk.text.strip()[:width]
+
+
+def cmd_ask(args: Namespace) -> int:
     store = InMemoryChunkStore.load(args.index)
     answers = AnswerService(store, HashingEmbedder(), ExtractiveModel())
     answer = answers.answer(args.question, principal=resolve(args))
@@ -283,7 +335,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-COMMANDS = {
+COMMANDS: dict[str, Callable[[Namespace], int]] = {
     "init": cmd_init,
     "ingest": cmd_ingest,
     "reconcile": cmd_reconcile,

@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 
 from ..answer import AnswerService
 from ..authz import Principal
+from ..documents import Chunk
 from ..embedding import EmbeddingProvider
 from ..identity import IdentityError, IdentityResolver
 from ..index import ChunkStore
@@ -77,6 +78,24 @@ class HitOut(BaseModel):
 
 class SearchOut(BaseModel):
     hits: list[HitOut]
+
+
+def locator_for(chunk: Chunk, store: ChunkStore, principal: Principal) -> str:
+    """The human-readable locator for a chunk, document title included.
+
+    The title is looked up rather than carried on the chunk, and it is looked
+    up *as the caller*, so this cannot become a way to learn the title of a
+    document you may not read. The caller already holds the chunk, so there
+    is nothing new to disclose — but the check keeps that true if this is ever
+    reached another way.
+
+    Shared because /v1/answer included the title while /v1/search and
+    /v1/chunks did not, so the same chunk had two different locators
+    depending on the route. For a document with no headings at all, the
+    titleless form degrades to a bare chunk id, which is not a citation.
+    """
+    document = store.get_document(chunk.document_id, principal=principal)
+    return chunk.citation(document.title if document else None)
 
 
 def create_app(
@@ -159,7 +178,7 @@ def create_app(
                 HitOut(
                     chunk_id=hit.chunk.chunk_id,
                     document_id=hit.chunk.document_id,
-                    locator=hit.chunk.citation(),
+                    locator=locator_for(hit.chunk, store, principal),
                     text=hit.chunk.text,
                     score=hit.score,
                 )
@@ -180,7 +199,7 @@ def create_app(
         return {
             "chunk_id": chunk.chunk_id,
             "document_id": chunk.document_id,
-            "locator": chunk.citation(),
+            "locator": locator_for(chunk, store, principal),
             "text": chunk.text,
         }
 

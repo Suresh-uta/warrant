@@ -92,6 +92,7 @@ class DocxParser(Parser):
         {"application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
     )
     extensions = frozenset({".docx"})
+    binary = True
 
     def parse(self, data: bytes, *, source_uri: str | None = None) -> list[Block]:
         try:

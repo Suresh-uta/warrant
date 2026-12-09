@@ -298,7 +298,11 @@ class Chunk:
         if title and path and path[0] == title:
             path = path[1:]
         if path:
-            parts.append(f"§ {' > '.join(path)}")
+            # The section mark separates a title from a path within it. With
+            # no title there is nothing to separate, and a locator opening
+            # with a stray "§" reads like something went missing.
+            joined = " > ".join(path)
+            parts.append(f"§ {joined}" if title else joined)
         if self.page_start is not None:
             if self.page_end is not None and self.page_end != self.page_start:
                 parts.append(f"(pp. {self.page_start}-{self.page_end})")

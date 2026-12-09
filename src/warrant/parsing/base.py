@@ -50,6 +50,11 @@ class Parser(ABC):
     #: File extensions this parser handles, lowercase, with the dot.
     extensions: frozenset[str] = frozenset()
 
+    #: True when the input is a binary container rather than readable text.
+    #: A connector must not decode these, and the conventions that only work
+    #: on text — front matter, for one — do not apply to them.
+    binary: bool = False
+
     @abstractmethod
     def parse(self, data: bytes, *, source_uri: str | None = None) -> list[Block]:
         """Parse ``data`` into blocks in reading order.

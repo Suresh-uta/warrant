@@ -96,6 +96,37 @@ answer = answers.answer(
 print(answer.text, answer.citations[0].locator, sep="\n")
 ```
 
+## Documents and their access rules
+
+Markdown, DOCX and PDF. Binary formats need the parsing extra:
+
+```sh
+pip install "warrant[parsing]"
+```
+
+A text document carries its rule in front matter:
+
+```markdown
+---
+title: Refund Policy
+allowed_groups: [support]
+min_clearance: 3
+---
+```
+
+A PDF or DOCX cannot, so its rule goes in a sidecar of the same name plus
+`.meta`:
+
+```
+corpus/handbook.pdf
+corpus/handbook.pdf.meta     <-  allowed_groups: [engineering]
+```
+
+A document with no rule is **denied to everyone** — invisible, not public.
+`warrant ingest` names those documents, and names files it had no parser for,
+because the argument for denying by default is that it is recoverable, and
+recoverable needs someone to notice.
+
 ## The access model
 
 Two primitives, both opaque to the engine:

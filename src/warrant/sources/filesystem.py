@@ -22,7 +22,18 @@ go with it, rather than silently defaulting to whatever the new location says.
 A file with no ``allowed_groups`` is **denied to everyone**. Not an error, not
 public — invisible. An uploader who forgets the field gets a document nobody
 can find, which is recoverable; the alternative is one everybody can read,
-which is not.
+which is not. ``warrant ingest`` names those documents, because recoverable
+only helps if someone can tell it happened.
+
+Binary documents — DOCX, PDF — cannot carry front matter, so their rule goes
+in a **sidecar** of the same name plus ``.meta``::
+
+    handbook.pdf
+    handbook.pdf.meta        <- allowed_groups: [engineering]
+
+Same syntax, minus the dashes. A sidecar is further from the content than
+front matter is, which is a real cost; the alternative is that no binary
+document can ever be given an access rule.
 """
 
 import re
@@ -31,6 +42,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 from ..authz import DocumentACL
+from ..parsing import PARSERS, parser_for
 from .base import SourceConnector, SourceDocument, SourceError, SourceRef
 
 #: A front-matter block: three dashes, content, three dashes, at the very top.
@@ -39,9 +51,29 @@ FRONT_MATTER = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n?", re.DOTALL)
 #: ``key: value`` within it.
 FIELD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$")
 
-#: Extensions this connector will offer. Anything else is ignored rather than
-#: guessed at — an unparseable file indexed as noise is worse than one absent.
-KNOWN_EXTENSIONS = {".md": "text/markdown", ".markdown": "text/markdown"}
+#: Suffix of the sidecar that carries a binary document's access rule.
+SIDECAR_SUFFIX = ".meta"
+
+
+def _known_extensions() -> dict[str, str | None]:
+    """Extensions to offer, taken from the registered parsers.
+
+    Derived rather than listed, because a hand-maintained copy drifts: the
+    DOCX and PDF parsers were registered while this connector still listed
+    only Markdown, so neither could ever be reached from a folder. Deriving
+    it means adding a parser is enough.
+    """
+    known: dict[str, str | None] = {}
+    for parser in PARSERS:
+        media_type = sorted(parser.media_types)[0] if parser.media_types else None
+        for extension in parser.extensions:
+            known[extension.lower()] = media_type
+    return known
+
+
+#: Anything outside this is ignored rather than guessed at — an unparseable
+#: file indexed as noise is worse than one absent.
+KNOWN_EXTENSIONS = _known_extensions()
 
 
 def parse_front_matter(text: str) -> tuple[dict[str, str], str]:
@@ -117,12 +149,23 @@ class FileSystemSource(SourceConnector):
         self.root = Path(root).expanduser().resolve()
         if not self.root.is_dir():
             raise SourceError(f"{self.root} is not a directory")
+        #: Files skipped by the most recent ``list``, so a caller can say so.
+        #: A document silently absent from the corpus is the failure this
+        #: project exists to prevent, arriving by a different route.
+        self.ignored: list[Path] = []
 
     # -- the interface -----------------------------------------------------
 
     def list(self, since: datetime | None = None) -> Iterator[SourceRef]:
+        self.ignored = []
         for path in sorted(self.root.rglob("*")):
-            if not path.is_file() or path.suffix.lower() not in KNOWN_EXTENSIONS:
+            if not path.is_file():
+                continue
+            if path.suffix.lower() not in KNOWN_EXTENSIONS:
+                # Sidecars and dotfiles are housekeeping, not missing
+                # documents, so they are not worth reporting.
+                if path.suffix != SIDECAR_SUFFIX and not path.name.startswith("."):
+                    self.ignored.append(path)
                 continue
             stat = path.stat()
             modified = datetime.fromtimestamp(stat.st_mtime, tz=UTC)
@@ -136,15 +179,39 @@ class FileSystemSource(SourceConnector):
                 modified_at=modified,
             )
 
+    def _sidecar(self, path: Path) -> dict[str, str]:
+        """Read ``<file>.meta`` beside a binary document, if it is there.
+
+        Absent is not an error: it yields no fields, and no fields means
+        denied to everyone — the same rule as a document whose front matter
+        was forgotten.
+        """
+        sidecar = path.with_name(path.name + SIDECAR_SUFFIX)
+        if not sidecar.exists():
+            return {}
+        fields, _ = parse_front_matter(
+            f"---\n{sidecar.read_text(encoding='utf-8').strip()}\n---\n"
+        )
+        return fields
+
     def fetch(self, uri: str) -> SourceDocument:
         path = self._path(uri)
-        text = path.read_text(encoding="utf-8", errors="replace")
-        fields, body = parse_front_matter(text)
+        raw = path.read_bytes()
         stat = path.stat()
+
+        # Decoding a DOCX or PDF as UTF-8 with errors="replace" does not fail
+        # — it quietly returns mangled text, and the parser then receives
+        # something that is no longer the file. Read bytes and only decode
+        # what is actually text.
+        if parser_for(extension=path.suffix.lower()).binary:
+            fields, data = self._sidecar(path), raw
+        else:
+            fields, body = parse_front_matter(raw.decode("utf-8", "replace"))
+            data = body.encode("utf-8")
 
         return SourceDocument(
             uri=uri,
-            data=body.encode("utf-8"),
+            data=data,
             acl=acl_from(fields),
             version_token=f"{stat.st_mtime_ns}-{stat.st_size}",
             media_type=KNOWN_EXTENSIONS.get(path.suffix.lower()),
