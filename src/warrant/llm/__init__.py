@@ -5,9 +5,11 @@ adapter slots in beside them without anything else changing.
 """
 
 from .base import Completion, LanguageModel, LLMError
+from .bedrock import BedrockLanguageModel
 from .fake import ExtractiveModel, ScriptedModel
 
 __all__ = [
+    "BedrockLanguageModel",
     "Completion",
     "ExtractiveModel",
     "LLMError",

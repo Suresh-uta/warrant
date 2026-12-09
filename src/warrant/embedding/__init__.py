@@ -7,12 +7,15 @@ measurement rather than argument.
 """
 
 from .base import EmbeddingError, EmbeddingProvider, Vector
+from .bedrock import CohereEmbedder, TitanEmbedder
 from .hashing import HashingEmbedder, cosine
 
 __all__ = [
+    "CohereEmbedder",
     "EmbeddingError",
     "EmbeddingProvider",
     "HashingEmbedder",
+    "TitanEmbedder",
     "Vector",
     "cosine",
 ]

@@ -29,6 +29,7 @@ api = ["fastapi>=0.115", "uvicorn[standard]>=0.30", "pydantic>=2.8"]
 postgres = ["psycopg[binary]>=3.2", "pgvector>=0.3"]
 opensearch = ["opensearch-py>=2.7"]
 anthropic = ["anthropic>=0.40"]
+bedrock = ["boto3>=1.35", "anthropic>=0.40"]
 parsing = ["pypdf>=5.0", "python-docx>=1.1", "markdown-it-py>=3.0"]
 chunking = ["tiktoken>=0.8"]
 dev = [
