@@ -21,6 +21,7 @@ from ..documents import Document
 from ..embedding import EmbeddingProvider
 from ..index import ChunkStore, SearchHit
 from ..llm import LanguageModel
+from ..retrieval import IterativeRetriever
 from .grounding import groundedness
 from .models import Answer, Citation
 
@@ -106,7 +107,12 @@ class AnswerService:
         max_passages: int = 10,
         max_answer_tokens: int = 1024,
         groundedness_floor: float = 0.6,
+        retriever: IterativeRetriever | None = None,
     ) -> None:
+        #: Optional. With one, a question whose answer spans two documents
+        #: gets a second search; without one, a single search as before.
+        #: Either way every search carries the same Principal.
+        self.retriever = retriever
         self.store = store
         self.embedder = embedder
         self.model = model
@@ -155,12 +161,17 @@ class AnswerService:
     # -- internals ---------------------------------------------------------
 
     def _retrieve(self, question: str, principal: Principal) -> list[_Passage]:
-        hits = self.store.search(
-            principal=principal,
-            query=question,
-            query_vector=self.embedder.embed_query(question),
-            limit=self.max_passages,
-        )
+        if self.retriever is not None:
+            hits = list(self.retriever.retrieve(question, principal=principal).hits)[
+                : self.max_passages
+            ]
+        else:
+            hits = self.store.search(
+                principal=principal,
+                query=question,
+                query_vector=self.embedder.embed_query(question),
+                limit=self.max_passages,
+            )
         # One lookup per distinct document rather than per hit; a long answer
         # usually cites several chunks of the same document.
         documents: dict[str, Document | None] = {}

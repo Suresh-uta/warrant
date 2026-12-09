@@ -89,7 +89,13 @@ class StructuralChunker:
         def flush() -> None:
             nonlocal pending, pending_tokens
             if pending:
-                drafts.append(self._draft(pending))
+                # A section containing only its own heading carries no
+                # content — the heading already reaches search through every
+                # child section's path. Emitting it produces a two-word chunk
+                # that BM25's length normalisation then ranks above the chunk
+                # holding the actual answer.
+                if not all(b.type is BlockType.HEADING for b in pending):
+                    drafts.append(self._draft(pending))
                 pending = []
                 pending_tokens = 0
 
@@ -118,6 +124,11 @@ class StructuralChunker:
             pending_tokens += size
 
         flush()
+        if not drafts and blocks:
+            # A document that is nothing but headings still has to produce
+            # something, or it would ingest to zero chunks and look like a
+            # parse failure.
+            drafts = [self._draft([block]) for block in blocks if block.text.strip()]
         return drafts
 
     # -- internals ---------------------------------------------------------

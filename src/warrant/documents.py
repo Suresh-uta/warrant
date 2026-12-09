@@ -261,13 +261,24 @@ class Chunk:
 
     @property
     def searchable_text(self) -> str:
-        """What gets indexed and embedded: the context, then the text.
+        """What gets indexed and embedded: section path, context, then text.
 
-        The context is prepended for retrieval only. An answer quotes ``text``,
-        so generated context can improve whether a chunk is *found* without
-        becoming something the model can quote as if it came from the source.
+        Everything before the text is prepended for retrieval only. An answer
+        quotes ``text``, so none of it can be quoted back as though the source
+        said it.
+
+        The section path is included because it is the cheapest possible form
+        of the context that enrichment pays a model to write. A chunk reading
+        "Refunds over 500 require manager approval" is findable by the words
+        "approval limits" only if the heading it sits under is searchable too.
         """
-        return f"{self.context}\n\n{self.text}" if self.context else self.text
+        parts = []
+        if self.heading_path:
+            parts.append(" > ".join(self.heading_path))
+        if self.context:
+            parts.append(self.context)
+        parts.append(self.text)
+        return "\n\n".join(parts)
 
     @property
     def section(self) -> str:
