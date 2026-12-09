@@ -319,3 +319,49 @@ def test_hits_carry_each_legs_score_as_well_as_the_fused_one():
     # Nothing shared a term with "refund approval" in the other chunk.
     worst = next(h for h in hits if h.chunk.chunk_id == "other")
     assert worst.keyword_score is None
+
+
+# --- snapshots -------------------------------------------------------------
+
+
+def test_an_index_survives_a_save_and_load(tmp_path):
+    """Enough persistence for a CLI session: ingest and ask are separate
+    processes, so without this the command line could not work."""
+    from warrant.documents import Document, content_hash_of, make_document_id
+
+    document = Document(
+        document_id="doc_a",
+        version=1,
+        source_type="file",
+        source_uri="file://a.md",
+        acl=DocumentACL.build(["finance"], min_clearance=3),
+        content_hash=content_hash_of(b"x"),
+        title="Refund Policy",
+    )
+    before = store_with(chunk())
+    before.put_document(document)
+
+    path = tmp_path / "index.json"
+    before.save(path)
+    after = InMemoryChunkStore.load(path)
+
+    assert len(after) == len(before)
+    assert [h.chunk.text for h in search(after, caller())] == [
+        h.chunk.text for h in search(before, caller())
+    ]
+    assert after.get_document("doc_a", principal=caller()).title == "Refund Policy"
+    assert make_document_id("file", "file://a.md")  # id helper still importable
+
+
+def test_loading_a_missing_snapshot_gives_an_empty_store(tmp_path):
+    assert len(InMemoryChunkStore.load(tmp_path / "nothing.json")) == 0
+
+
+def test_a_snapshot_preserves_the_access_rule(tmp_path):
+    before = store_with(chunk(groups=("executive",), clearance=7))
+    path = tmp_path / "index.json"
+    before.save(path)
+    after = InMemoryChunkStore.load(path)
+
+    assert search(after, caller(groups=("finance",))) == []
+    assert len(search(after, caller(groups=("executive",), clearance=9))) == 1

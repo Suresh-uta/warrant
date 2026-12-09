@@ -96,7 +96,8 @@ def test_an_answer_carries_a_locator_and_the_quoted_text():
     assert answer.text == "Refunds over 500 require manager approval."
     assert answer.has_citations
     citation = answer.citations[0]
-    assert citation.locator == "Refund Policy § Refund Policy > Approval limits (p. 4)"
+    # The H1 is also the title, so it is not repeated in the locator.
+    assert citation.locator == "Refund Policy § Approval limits (p. 4)"
     assert citation.text == "Refunds over 500 require manager approval."
     assert answer.groundedness == 1.0
     assert answer.warnings == ()
@@ -194,9 +195,17 @@ def test_generated_context_is_never_quoted_back():
 
 
 def test_a_locator_containing_an_angle_bracket_does_not_close_the_tag():
-    """Heading paths render as 'A > B', which would end the attribute early."""
+    """A nested heading path renders as 'A > B', which would otherwise end
+    the attribute early and make the rest of it read as passage content."""
+    store = build_store()
+    nested = replace(
+        store.get("c1", principal=ANALYST),
+        heading_path=("Refunds", "Approval limits"),
+    )
+    store.upsert([nested], EMBEDDER.embed_documents([nested.searchable_text]))
+
     model = ScriptedModel("answer")
-    service(build_store(), model).answer("q", principal=ANALYST)
+    service(store, model).answer("q", principal=ANALYST)
     _, user = model.calls[0]
 
     assert "&gt;" in user  # the locator's > was escaped

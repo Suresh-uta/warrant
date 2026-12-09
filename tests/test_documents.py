@@ -205,3 +205,16 @@ def test_citation_renders_a_page_range_when_a_chunk_spans_pages():
 def test_citation_falls_back_to_the_chunk_id():
     """Never return an empty locator — an uncitable chunk is still traceable."""
     assert a_chunk().citation() == "c1"
+
+
+def test_a_title_repeated_as_the_top_heading_is_not_printed_twice():
+    """An H1 and the title are normally the same words."""
+    chunk = a_chunk(heading_path=("Refund Policy", "Approval limits"))
+    assert chunk.citation("Refund Policy") == "Refund Policy § Approval limits"
+
+
+def test_a_section_path_that_does_not_start_with_the_title_is_untouched():
+    chunk = a_chunk(heading_path=("Refunds", "Approval limits"))
+    assert chunk.citation("Refund Policy") == (
+        "Refund Policy § Refunds > Approval limits"
+    )

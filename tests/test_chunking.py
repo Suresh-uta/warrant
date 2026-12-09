@@ -223,6 +223,5 @@ def test_parse_chunk_and_stamp_produces_indexable_chunks():
     # The table survived into a chunk that can be cited.
     table_chunk = chunks[1]
     assert "| Over 500  | Manager      |" in table_chunk.text
-    assert table_chunk.citation("Refund Policy") == (
-        "Refund Policy § Refund Policy > Approval limits"
-    )
+    # The document's H1 is also its title, so it is not repeated.
+    assert table_chunk.citation("Refund Policy") == ("Refund Policy § Approval limits")

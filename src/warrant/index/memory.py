@@ -16,8 +16,11 @@ checks against ``authorize`` — and it is applied while candidates are being
 gathered, not to the results afterwards.
 """
 
+import json
 from collections.abc import Iterator, Sequence
 from dataclasses import replace
+from datetime import date
+from pathlib import Path
 
 from ..authz import DocumentACL, Principal, acl_filter_for, admits
 from ..documents import Chunk, ChunkState, Document
@@ -189,3 +192,123 @@ class InMemoryChunkStore(ChunkStore):
 
     def scan_all(self) -> Iterator[Chunk]:
         return iter(list(self._chunks.values()))
+
+    # -- snapshots ---------------------------------------------------------
+    #
+    # Enough persistence for a command-line session, where ingesting and
+    # asking are separate processes. Not a database: the whole index is
+    # rewritten on save and read into memory on load, and vectors in JSON are
+    # bulky. It exists so the CLI can be real rather than re-ingesting on
+    # every command.
+
+    def save(self, path: str | Path) -> None:
+        """Write the whole index to one JSON file."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "chunks": [
+                {**_chunk_to_dict(chunk), "vector": self._vectors[chunk_id]}
+                for chunk_id, chunk in self._chunks.items()
+            ],
+            "documents": [_document_to_dict(d) for d in self._documents.values()],
+        }
+        target.write_text(json.dumps(payload), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: str | Path) -> "InMemoryChunkStore":
+        """Read an index back, or return an empty store if there is none."""
+        source = Path(path)
+        store = cls()
+        if not source.exists():
+            return store
+
+        payload = json.loads(source.read_text(encoding="utf-8"))
+        chunks, vectors = [], []
+        for record in payload.get("chunks", []):
+            vectors.append(record.pop("vector"))
+            chunks.append(_chunk_from_dict(record))
+        store.upsert(chunks, vectors)
+        for record in payload.get("documents", []):
+            store.put_document(_document_from_dict(record))
+        return store
+
+
+def _chunk_to_dict(chunk: Chunk) -> dict:
+    return {
+        "chunk_id": chunk.chunk_id,
+        "document_id": chunk.document_id,
+        "document_version": chunk.document_version,
+        "ordinal": chunk.ordinal,
+        "text": chunk.text,
+        "context": chunk.context,
+        "heading_path": list(chunk.heading_path),
+        "page_start": chunk.page_start,
+        "page_end": chunk.page_end,
+        "block_ids": list(chunk.block_ids),
+        "min_clearance": chunk.min_clearance,
+        "allowed_groups": sorted(chunk.allowed_groups),
+        "state": str(chunk.state),
+    }
+
+
+def _chunk_from_dict(record: dict) -> Chunk:
+    return Chunk(
+        chunk_id=record["chunk_id"],
+        document_id=record["document_id"],
+        document_version=record["document_version"],
+        ordinal=record["ordinal"],
+        text=record["text"],
+        min_clearance=record.get("min_clearance"),
+        allowed_groups=frozenset(record.get("allowed_groups") or ()),
+        state=ChunkState(record["state"]),
+        context=record.get("context"),
+        heading_path=tuple(record.get("heading_path") or ()),
+        page_start=record.get("page_start"),
+        page_end=record.get("page_end"),
+        block_ids=tuple(record.get("block_ids") or ()),
+    )
+
+
+def _document_to_dict(document: Document) -> dict:
+    return {
+        "document_id": document.document_id,
+        "version": document.version,
+        "source_type": document.source_type,
+        "source_uri": document.source_uri,
+        "content_hash": document.content_hash,
+        "config_hash": document.config_hash,
+        "title": document.title,
+        "effective_date": _iso(document.effective_date),
+        "expiry_date": _iso(document.expiry_date),
+        "last_verified": _iso(document.last_verified),
+        "min_clearance": document.acl.min_clearance,
+        "allowed_groups": sorted(document.acl.allowed_groups),
+    }
+
+
+def _document_from_dict(record: dict) -> Document:
+    return Document(
+        document_id=record["document_id"],
+        version=record["version"],
+        source_type=record["source_type"],
+        source_uri=record["source_uri"],
+        acl=DocumentACL(
+            min_clearance=record.get("min_clearance"),
+            allowed_groups=frozenset(record.get("allowed_groups") or ()),
+        ),
+        content_hash=record["content_hash"],
+        config_hash=record.get("config_hash"),
+        title=record.get("title"),
+        effective_date=_parse_date(record.get("effective_date")),
+        expiry_date=_parse_date(record.get("expiry_date")),
+        last_verified=_parse_date(record.get("last_verified")),
+    )
+
+
+def _iso(value: date | None) -> str | None:
+    return value.isoformat() if value else None
+
+
+def _parse_date(value: str | None) -> date | None:
+    return date.fromisoformat(value) if value else None

@@ -35,23 +35,40 @@ how this one is built.
 git clone https://github.com/Suresh-uta/warrant && cd warrant
 python3.12 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-pytest
 ```
 
-Then point it at a folder of Markdown. Access rules live in front matter:
+Then see the whole idea in four commands:
 
-```markdown
----
-title: Refund Policy
-allowed_groups: [support]
----
+```sh
+warrant init     # writes ./corpus with two documents, and a subjects file
+warrant ingest
 
-# Refund Policy
+warrant ask "who approves something over 500" --as tok-agent
+# Approval limits
+#
+# Refunds over 500 require manager approval.
+#
+# Sources:
+#   - Refund Policy § Approval limits
 
-## Approval limits
-
-Refunds over 500 require manager approval.
+warrant ask "who approves something over 500" --as tok-exec
+# Approval limits
+#
+# Salary changes over 500 require VP approval.
+#
+# Sources:
+#   - Compensation Review § Approval limits
 ```
+
+Same question, two callers, two answers — and neither can see the other's
+document. `--as` takes a *token*, resolved against a subjects file; there is
+deliberately no flag for setting your own groups.
+
+No credentials and no network: the embedder and the model are deterministic
+stand-ins, so this runs anywhere. That also means answers are extractive
+rather than written — `warrant status` says so. Swap in Bedrock for real ones.
+
+As a library, it is the same objects underneath:
 
 ```python
 from warrant.answer import AnswerService
@@ -63,7 +80,7 @@ from warrant.llm import ExtractiveModel
 from warrant.sources import FileSystemSource
 
 embedder, store = HashingEmbedder(), InMemoryChunkStore()
-IngestPipeline(FileSystemSource("./docs"), store, embedder).ingest_all()
+IngestPipeline(FileSystemSource("./corpus"), store, embedder).ingest_all()
 
 resolver = StaticIdentityResolver(
     {
@@ -76,17 +93,8 @@ answer = answers.answer(
     "who approves a refund over 500",
     principal=resolver.resolve("tok-agent"),
 )
-print(answer.text)
-# Approval limits
-#
-# Refunds over 500 require manager approval.
-
-print(answer.citations[0].locator)
-# Refund Policy § Refund Policy > Approval limits
+print(answer.text, answer.citations[0].locator, sep="\n")
 ```
-
-No credentials, no network, no model — the stand-ins are deterministic so the
-whole pipeline runs in CI. Swap in Bedrock when you want real answers.
 
 ## The access model
 
@@ -133,6 +141,7 @@ document, never an exposed one.
 | **answer** | citations, computed staleness warnings, groundedness check |
 | **ingest** | idempotent pipeline, safe permission updates, reconciliation |
 | **api** | FastAPI surface |
+| **cli** | `warrant init / ingest / ask / search / status / reconcile` |
 
 ## Adapters
 

@@ -39,3 +39,8 @@ data/
 *.heic
 *.webp
 !docs/assets/**
+
+# Written by the warrant CLI
+.warrant/
+corpus/
+warrant.subjects.json

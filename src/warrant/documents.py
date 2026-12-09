@@ -285,10 +285,20 @@ class Chunk:
         return " > ".join(self.heading_path)
 
     def citation(self, title: str | None = None) -> str:
-        """A human-readable locator, e.g. ``Refund Policy / Limits (p. 4)``."""
+        """A human-readable locator, e.g. ``Refund Policy § Limits (p. 4)``.
+
+        When the document's top heading is also its title — the usual shape,
+        since an H1 and the title are normally the same words — that element
+        is dropped from the section path. Otherwise every citation reads
+        "Refund Policy § Refund Policy > Limits", which is noise in the one
+        string a reader is meant to act on.
+        """
         parts: list[str] = [title] if title else []
-        if self.heading_path:
-            parts.append(f"§ {self.section}")
+        path = self.heading_path
+        if title and path and path[0] == title:
+            path = path[1:]
+        if path:
+            parts.append(f"§ {' > '.join(path)}")
         if self.page_start is not None:
             if self.page_end is not None and self.page_end != self.page_start:
                 parts.append(f"(pp. {self.page_start}-{self.page_end})")
