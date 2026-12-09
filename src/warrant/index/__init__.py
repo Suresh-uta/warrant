@@ -7,11 +7,13 @@ other adapter must match.
 
 from .base import ChunkStore, SearchHit
 from .memory import InMemoryChunkStore
+from .opensearch import OpenSearchChunkStore
 from .ranking import bm25_scores, fuse, rank, tokenize
 
 __all__ = [
     "ChunkStore",
     "InMemoryChunkStore",
+    "OpenSearchChunkStore",
     "SearchHit",
     "bm25_scores",
     "fuse",
