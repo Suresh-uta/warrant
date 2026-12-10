@@ -96,6 +96,29 @@ answer = answers.answer(
 print(answer.text, answer.citations[0].locator, sep="\n")
 ```
 
+## Over HTTP
+
+```sh
+pip install "warrant[api]"
+warrant serve                 # http://127.0.0.1:8000/docs
+```
+
+```sh
+curl -s localhost:8000/v1/answer \
+  -H 'authorization: Bearer tok-agent' \
+  -H 'content-type: application/json' \
+  -d '{"question":"who approves a refund over 500"}'
+```
+
+Every route resolves the caller from the `Authorization` header through an
+`IdentityResolver` — the only place a `Principal` enters the HTTP layer. No
+route can be written without one, because it would have no principal to pass
+to the store, and the store refuses a search that has none.
+
+`serve` binds to localhost. It serves plaintext tokens from a file and a
+stand-in model, and a default of `0.0.0.0` would leave that one flag from
+being reachable on a network.
+
 ## Documents and their access rules
 
 Markdown, DOCX and PDF. Binary formats need the parsing extra:
@@ -172,7 +195,7 @@ document, never an exposed one.
 | **answer** | citations, computed staleness warnings, groundedness check |
 | **ingest** | idempotent pipeline, safe permission updates, reconciliation |
 | **api** | FastAPI surface |
-| **cli** | `warrant init / ingest / ask / search / status / reconcile` |
+| **cli** | `warrant init / ingest / ask / search / status / reconcile / serve` |
 
 ## Adapters
 

@@ -303,6 +303,55 @@ def cmd_ask(args: Namespace) -> int:
     return 0
 
 
+def cmd_serve(args: Namespace) -> int:
+    """Serve the HTTP API over the index on disk.
+
+    Binds to localhost by design. What this serves is a demo: bearer tokens
+    are plaintext in a file beside the index, and the model is a stand-in.
+    Defaulting to 0.0.0.0 would make that one flag away from being reachable
+    on a network, and convenience defaults are how such things end up
+    deployed. Pass --host explicitly to widen it.
+
+    The index is read once, at startup. Ingesting while this runs will not
+    appear until it restarts — predictable, and the alternative is a file
+    watcher whose staleness window is harder to explain than a restart.
+    """
+    try:
+        import uvicorn
+
+        from .api import create_app
+    except ImportError as error:
+        raise SystemExit(
+            f"serving needs the api extra: pip install 'warrant[api]' ({error})"
+        ) from error
+
+    store = InMemoryChunkStore.load(args.index)
+    if not len(store):
+        print(f"! {args.index} is empty — run `warrant ingest` first")
+
+    embedder = HashingEmbedder()
+    app = create_app(
+        resolver=load_resolver(args.subjects),
+        answer_service=AnswerService(store, embedder, ExtractiveModel()),
+        store=store,
+        embedder=embedder,
+    )
+
+    print(f"index     {args.index} ({len(store)} chunks)")
+    print(f"subjects  {args.subjects}")
+    print(f"docs      http://{args.host}:{args.port}/docs")
+    print("\nStand-ins, not a deployment: tokens are plaintext and answers")
+    print("are extractive. Bound to localhost.\n")
+    # uvicorn.run blocks, and stdout is block-buffered when it is not a
+    # terminal — so redirected to a file or a pipe, none of the above would
+    # appear until the server exits. Losing a banner is trivial; losing the
+    # line that says this is not a deployment is not.
+    sys.stdout.flush()
+
+    uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
+    return 0
+
+
 # -- wiring -----------------------------------------------------------------
 
 
@@ -322,6 +371,12 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("reconcile", help="remove documents gone from the source")
     commands.add_parser("status", help="show what is indexed")
 
+    serve = commands.add_parser("serve", help="serve the HTTP API")
+    # Localhost, not 0.0.0.0: see cmd_serve.
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8000)
+    serve.add_argument("--log-level", default="info", dest="log_level")
+
     ask = commands.add_parser("ask", help="ask a question")
     ask.add_argument("question")
     ask.add_argument("--as", dest="token", required=True, help="caller's token")
@@ -340,6 +395,7 @@ COMMANDS: dict[str, Callable[[Namespace], int]] = {
     "ingest": cmd_ingest,
     "reconcile": cmd_reconcile,
     "status": cmd_status,
+    "serve": cmd_serve,
     "ask": cmd_ask,
     "search": cmd_search,
 }

@@ -221,3 +221,90 @@ def test_search_shows_the_document_title_and_real_prose(project, capsys):
     assert "Refund Policy §" in out  # title present, no stray mark
     assert not out.lstrip().startswith("§")
     assert "require manager approval" in out  # prose, not just the heading
+
+
+# --- serve -----------------------------------------------------------------
+
+
+def test_serve_binds_to_localhost_unless_told_otherwise(project, monkeypatch, capsys):
+    """What this serves is a demo with plaintext tokens. A default of
+    0.0.0.0 would put it one flag from being reachable on a network."""
+    run("init")
+    run("ingest")
+    captured = {}
+
+    def fake_run(app, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr("uvicorn.run", fake_run)
+    capsys.readouterr()
+
+    assert run("serve") == 0
+    assert captured["host"] == "127.0.0.1"
+    assert captured["port"] == 8000
+
+
+def test_serve_honours_an_explicit_host_and_port(project, monkeypatch):
+    run("init")
+    run("ingest")
+    captured = {}
+    monkeypatch.setattr("uvicorn.run", lambda app, **kw: captured.update(kw))
+
+    run("serve", "--host", "0.0.0.0", "--port", "9001")
+    assert (captured["host"], captured["port"]) == ("0.0.0.0", 9001)
+
+
+def test_serve_says_it_is_not_a_deployment(project, monkeypatch, capsys):
+    run("init")
+    run("ingest")
+    monkeypatch.setattr("uvicorn.run", lambda app, **kw: None)
+    capsys.readouterr()
+
+    run("serve")
+    out = capsys.readouterr().out
+    assert "not a deployment" in out
+    assert "localhost" in out
+
+
+def test_serve_warns_when_the_index_is_empty(project, monkeypatch, capsys):
+    """Serving an empty index answers every question with "nothing found",
+    which reads as a retrieval bug rather than a missing ingest."""
+    run("init")
+    monkeypatch.setattr("uvicorn.run", lambda app, **kw: None)
+    capsys.readouterr()
+
+    run("serve")
+    assert "warrant ingest" in capsys.readouterr().out
+
+
+def test_serve_builds_an_app_that_enforces_permissions(project, monkeypatch):
+    """The wiring is the part that can be wrong: a serve command that built
+    the app without the resolver would answer every request."""
+    from fastapi.testclient import TestClient
+
+    run("init")
+    run("ingest")
+    built = {}
+    monkeypatch.setattr("uvicorn.run", lambda app, **kw: built.update(app=app))
+    run("serve")
+
+    http = TestClient(built["app"])
+    assert http.post("/v1/answer", json={"question": "x"}).status_code == 401
+
+    agent = http.post(
+        "/v1/answer",
+        json={"question": "who approves a refund over 500"},
+        headers={"authorization": "Bearer tok-agent"},
+    ).json()
+    assert [c["locator"] for c in agent["citations"]] == [
+        "Refund Policy § Approval limits"
+    ]
+
+    executive = http.post(
+        "/v1/answer",
+        json={"question": "who approves a refund over 500"},
+        headers={"authorization": "Bearer tok-exec"},
+    ).json()
+    assert all("Refund Policy" not in c["locator"] for c in executive["citations"]), (
+        "the executive is not in support and must not see the refund policy"
+    )
