@@ -34,7 +34,13 @@ from hashlib import sha256
 from pathlib import PurePosixPath
 
 from ..chunking import StructuralChunker
-from ..documents import Document, chunks_for, content_hash_of, make_document_id
+from ..documents import (
+    Chunk,
+    Document,
+    chunks_for,
+    content_hash_of,
+    make_document_id,
+)
 from ..embedding import EmbeddingProvider
 from ..enrichment import ContextualEnricher
 from ..index import ChunkStore
@@ -153,8 +159,12 @@ class IngestPipeline:
         # 2. Nothing else to do? Record the new rule and stop. This is the
         #    path most events take.
         if not (content_changed or config_changed):
+            # content_changed is True whenever there is no existing record,
+            # so reaching here proves there is one. Asserted because the
+            # boolean above hides that from a type checker, and both returns
+            # below read existing.version.
+            assert existing is not None
             if acl_changed or metadata_changed:
-                assert existing is not None
                 self.store.put_document(
                     Document(**{**existing.__dict__, "acl": fetched.acl, **metadata})
                 )
@@ -251,7 +261,7 @@ class IngestPipeline:
                 return document
         return None
 
-    def _build_chunks(self, document: Document, data: bytes, uri: str):
+    def _build_chunks(self, document: Document, data: bytes, uri: str) -> list[Chunk]:
         parser = parser_for(extension=PurePosixPath(uri).suffix)
         blocks = parser.parse(data, source_uri=uri)
         drafts = self.chunker.chunk(blocks)

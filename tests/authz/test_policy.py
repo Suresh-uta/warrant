@@ -18,6 +18,7 @@ from warrant.authz import (
     DocumentACL,
     Principal,
     acl_filter_for,
+    admits,
     authorize,
 )
 from warrant.authz.policy import (
@@ -181,3 +182,40 @@ def test_filter_matches_policy(caller, document_acl):
         "AclFilter and policy.authorize disagree. One of them leaks or one of "
         "them silently drops authorized results."
     )
+
+
+# --- the no-clearance ceiling ----------------------------------------------
+#
+# admits() tests the ceiling against None directly rather than asking
+# excludes_all_clearance_gated, so that a type checker can prove the
+# comparison is never ``int > None``. That decoupling is deliberate, and it
+# means the two could now drift. These pin them together.
+
+
+def test_the_property_means_exactly_a_missing_ceiling():
+    """Adapters are told to honour this property; admits() open-codes the
+    same condition. If the property ever means something else, every store
+    adapter diverges from the reference semantics at once."""
+    for clearance in (None, 0, 1, 5, 99):
+        f = acl_filter_for(principal(clearance=clearance))
+        assert f.excludes_all_clearance_gated == (f.clearance_ceiling is None)
+
+
+def test_admits_agrees_with_the_property_on_clearance_gated_content():
+    gated = acl(clearance=3)
+    for clearance in (None, 0, 2, 3, 4, 99):
+        f = acl_filter_for(principal(clearance=clearance))
+        if f.excludes_all_clearance_gated:
+            assert not admits(f, gated), (
+                "a filter that excludes all clearance-gated content must "
+                "admit none of it"
+            )
+
+
+def test_a_caller_with_no_clearance_is_denied_gated_content_but_not_open():
+    """No clearance is not clearance zero, and not unbounded either."""
+    unclearanced = acl_filter_for(principal(clearance=None))
+
+    assert not admits(unclearanced, acl(clearance=0))
+    assert not admits(unclearanced, acl(clearance=3))
+    assert admits(unclearanced, acl(clearance=None))

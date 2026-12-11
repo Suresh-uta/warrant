@@ -75,3 +75,11 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 python_version = "3.11"
 strict = true
 files = ["src/warrant"]
+
+# The cloud adapters import SDKs that are only installed with their extra, so
+# a missing stub there is a property of the extras rather than a defect. Each
+# module is listed by name instead of switching the check off globally, so a
+# genuinely missing import anywhere else still fails.
+[[tool.mypy.overrides]]
+module = ["boto3", "boto3.*", "botocore", "botocore.*", "anthropic", "anthropic.*", "uvicorn"]
+ignore_missing_imports = true

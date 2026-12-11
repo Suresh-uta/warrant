@@ -21,6 +21,7 @@ size of this file.
 """
 
 import re
+from collections.abc import Callable
 
 from ..documents import Block, BlockType
 from .base import HeadingStack, Parser
@@ -151,7 +152,9 @@ class _Scanner:
 
         self.emit(BlockType.CODE, body)
 
-    def take_while(self, block_type: BlockType, predicate) -> None:
+    def take_while(
+        self, block_type: BlockType, predicate: Callable[[str], bool]
+    ) -> None:
         """Consume consecutive lines matching ``predicate`` as one block."""
         body: list[str] = []
         while self.index < len(self.lines) and predicate(self.lines[self.index]):

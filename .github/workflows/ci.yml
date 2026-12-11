@@ -35,7 +35,23 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]"
       - run: ruff check .
+      - run: ruff format --check .
       - run: pytest -v
+
+  types:
+    # Split out like the authz probes, and for a related reason. mypy is what
+    # proves the clearance comparison in authz/filters.py can never be
+    # "int > None" — the comparison that decides whether restricted content
+    # is admitted. A type failure there deserves its own red check rather
+    # than being read as a lint nit.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: mypy
 
   authz-probes:
     # The red-team suite is split out so it is visible as its own required

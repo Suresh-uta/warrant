@@ -82,9 +82,17 @@ def admits(acl_filter: AclFilter, acl: DocumentACL) -> bool:
         # A caller with no clearance clears no bar. Reading "no ceiling" as
         # "unbounded" here would invert the policy, and is the single most
         # dangerous mistranslation available to an adapter.
-        if acl_filter.excludes_all_clearance_gated:
+        #
+        # The ceiling is bound to a local and tested against None directly,
+        # rather than asking excludes_all_clearance_gated, so that a type
+        # checker can prove the comparison below is never ``int > None``.
+        # The property means exactly this condition and is what adapters are
+        # told to honour; tests/authz asserts the two agree. Relying on an
+        # invariant a checker cannot see is a poor trade in this function.
+        ceiling = acl_filter.clearance_ceiling
+        if ceiling is None:
             return False
-        if acl.min_clearance > acl_filter.clearance_ceiling:
+        if acl.min_clearance > ceiling:
             return False
     return bool(acl.allowed_groups & acl_filter.group_terms)
 

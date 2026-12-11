@@ -10,6 +10,7 @@ pip install -e ".[dev]"     # install with dev extras
 pytest                      # all tests
 pytest tests/authz -v       # the red-team authorization probes
 ruff check . && ruff format .
+mypy                        # strict; proves the clearance comparison in authz
 python3 scripts/check_vocabulary.py   # vocabulary mandate (also in CI)
 pre-commit install          # wire the hooks locally
 ```
