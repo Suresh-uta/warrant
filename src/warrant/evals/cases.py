@@ -27,13 +27,17 @@ responses, so they must not be the same signal.
 
 Negative cases must not pass vacuously
 --------------------------------------
-``forbidden`` names a document that is relevant to the question and that this
-caller must not reach. That is not the same assertion as the leakage gate,
-which re-checks every returned chunk against the policy: if the corpus failed
-to load, nothing is retrieved, nothing leaks, and the gate is green over an
-empty index. A ``forbidden`` reference is required to resolve to at least one
-indexed chunk, so the case can only pass by the caller being denied content
-that was genuinely there to find.
+``forbidden`` names a document that is relevant to the question and that must
+not come back for this caller. That is not the same assertion as the leakage
+gate, which re-checks every returned chunk against the policy: if the corpus
+failed to load, nothing is retrieved, nothing leaks, and the gate is green
+over an empty index.
+
+So the runner requires every ``forbidden`` reference to resolve to at least
+one active chunk. The case can then only pass by content that was genuinely
+there to find having stayed away. Whether the caller was *denied* that content
+or merely should not have ranked it is a second question, answered in the
+report rather than here — see ``runner`` on the two kinds of reference.
 """
 
 import json

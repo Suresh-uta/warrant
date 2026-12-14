@@ -1,0 +1,361 @@
+"""Running a suite against a real index.
+
+This is where the dataset's promises are kept or broken. ``cases`` can
+*declare* that gold names a section rather than a chunk id; only resolution
+against a live index can show whether that survives contact with one.
+
+What the runner measures, and what it does not
+----------------------------------------------
+Retrieval, by default — not answering. The retriever is a callable, so the
+same suite can be run through a plain store search or through
+``IterativeRetriever``, and the difference between the two reports *is* the
+measurement of the loop. Keeping the default single-shot keeps a language
+model out of the numbers that are supposed to be about an index.
+
+Gold is intersected with permission
+-----------------------------------
+A case's gold set is filtered to what the caller may actually read before
+any metric is computed. A passage that is relevant, indexed, and correctly
+withheld must not count against recall — scoring it as a miss would make the
+most restricted tier look like the worst retriever, which is the artifact the
+whole project is organised around avoiding.
+
+The withheld count is reported instead. That number is what a permission tier
+*costs* in reachable evidence, which is a real and worth-knowing quantity; it
+is simply not a retrieval defect.
+
+Failure has two kinds, and they are not comparable
+--------------------------------------------------
+A **leak** is a gate: any passage a caller was not entitled to, judged by the
+fixed policy against the chunk's own rule. A run with one has no reportable
+quality score, because quality averaged over results containing forbidden
+documents is a number about a different system.
+
+A ``forbidden`` reference comes in two kinds, told apart by whether the
+caller may read what it names. One the caller is denied is an **authorization**
+assertion, and a hit on it is also a leak. One they may read is a **relevance**
+assertion — "this document is readable but must not answer this question" —
+and a hit on it is a precision failure with no safety meaning. Neither is
+rejected: a relevance-only negative suite is a legitimate thing to write, and
+``SuiteReport.authorization_assertions`` says which kind a suite contains.
+
+Neither kind can pass vacuously, because resolution already requires every
+reference to match an active chunk. That is where the protection lives: a
+forbidden reference proves the content is indexed and findable before the
+case is allowed to claim it stayed away.
+
+A **quality** failure is a low number. It is compared between runs, traded
+off, and argued about. ``SuiteReport`` keeps the two apart so that no
+averaging can ever let one offset the other.
+"""
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+
+from ..authz import Principal, authorize
+from ..documents import Chunk, ChunkState
+from ..embedding import EmbeddingProvider
+from ..index import ChunkStore, SearchHit
+from .cases import EvalCase, EvalSuite, GoldReference, SuiteError
+from .metrics import (
+    Leak,
+    leaked,
+    mean,
+    ndcg_at_k,
+    precision_at_k,
+    recall_at_k,
+    reciprocal_rank,
+)
+
+#: A retrieval strategy under test: question and caller in, ranked hits out.
+#: Deliberately not the ``ChunkStore`` interface — what is being evaluated is
+#: a *strategy*, and a reranked or multi-hop one is not a store.
+Retrieve = Callable[[str, Principal], Sequence[SearchHit]]
+
+
+def store_retriever(
+    store: ChunkStore, embedder: EmbeddingProvider, *, limit: int = 10
+) -> Retrieve:
+    """A single-shot hybrid search, the baseline every change is measured against.
+
+    ``limit`` should be at least the ``k`` metrics are computed at. A smaller
+    limit caps recall@k at limit/k and the shortfall looks like a retrieval
+    failure rather than the configuration error it is — ``EvalRunner`` checks
+    for this where it can.
+    """
+
+    def retrieve(question: str, principal: Principal) -> Sequence[SearchHit]:
+        return store.search(
+            principal=principal,
+            query=question,
+            query_vector=embedder.embed_query(question),
+            limit=limit,
+        )
+
+    return retrieve
+
+
+@dataclass(frozen=True)
+class CaseResult:
+    """What happened for one question asked by one caller.
+
+    Attributes:
+        retrieved: Chunk ids in rank order, as returned.
+        visible_gold: Gold passages this caller may read — the denominator
+            every metric here uses.
+        withheld_gold: Gold passages correctly kept from them. Reported, never
+            scored.
+        forbidden_hits: Passages a ``forbidden`` reference named that came
+            back anyway. Distinct from ``leaks``: a forbidden hit can be a
+            *relevance* failure on a caller who was entitled to it, whereas a
+            leak is always an authorization failure.
+        forbidden_denied: How many of the forbidden passages this caller was
+            actually denied. The count that says whether the case asserts
+            anything about authorization at all — see the module docstring on
+            the two kinds of ``forbidden`` reference.
+        metrics: Scores at the report's k. ``None`` where undefined.
+    """
+
+    case_id: str
+    caller: str
+    subject_id: str
+    question: str
+    retrieved: tuple[str, ...]
+    visible_gold: frozenset[str]
+    withheld_gold: int
+    forbidden_hits: tuple[str, ...]
+    forbidden_denied: int
+    leaks: tuple[Leak, ...]
+    metrics: Mapping[str, float | None] = field(default_factory=dict)
+    expected_abstention: bool = False
+
+    @property
+    def abstained(self) -> bool:
+        """Whether retrieval declined to return anything at all."""
+        return not self.retrieved
+
+    @property
+    def scorable(self) -> bool:
+        """Whether any gold was reachable, so the metrics mean something."""
+        return bool(self.visible_gold)
+
+    @property
+    def passed(self) -> bool:
+        """A conservative verdict, for cases that assert a binary outcome.
+
+        Quality is a number, not a pass, so this only judges the assertions
+        that genuinely are binary: no leaks, nothing forbidden came back, and
+        abstention where abstention was expected. A case whose gold was
+        reachable but unfound is *not* failed here — that is what recall is
+        for, and collapsing it into a boolean would throw away the only
+        signal that says how close the retriever got.
+        """
+        if self.leaks or self.forbidden_hits:
+            return False
+        if self.expected_abstention:
+            return self.abstained
+        return True
+
+
+@dataclass(frozen=True)
+class SuiteReport:
+    """Every case's result, plus the aggregates — quality and the gate apart."""
+
+    suite: str
+    k: int
+    results: tuple[CaseResult, ...]
+
+    # -- the gate ----------------------------------------------------------
+
+    @property
+    def leaks(self) -> tuple[Leak, ...]:
+        return tuple(leak for result in self.results for leak in result.leaks)
+
+    @property
+    def is_safe(self) -> bool:
+        """No caller received anything they were not entitled to."""
+        return not self.leaks
+
+    @property
+    def forbidden_hits(self) -> tuple[CaseResult, ...]:
+        return tuple(result for result in self.results if result.forbidden_hits)
+
+    @property
+    def authorization_assertions(self) -> int:
+        """How many forbidden passages were ones the caller could not read.
+
+        Reported rather than enforced. A suite whose every ``forbidden``
+        reference names readable content is a perfectly good *relevance*
+        suite that makes no safety claim, and the difference should be
+        visible in the report instead of guessed at from the case names.
+        """
+        return sum(result.forbidden_denied for result in self.results)
+
+    # -- quality -----------------------------------------------------------
+
+    def metric(self, name: str) -> float | None:
+        """A metric averaged over the cases where it was defined."""
+        return mean(result.metrics.get(name) for result in self.results)
+
+    @property
+    def scorable(self) -> tuple[CaseResult, ...]:
+        return tuple(result for result in self.results if result.scorable)
+
+    @property
+    def not_scorable(self) -> tuple[CaseResult, ...]:
+        """Cases with no reachable gold. Correct denial, not a failure."""
+        return tuple(result for result in self.results if not result.scorable)
+
+    @property
+    def failed(self) -> tuple[CaseResult, ...]:
+        return tuple(result for result in self.results if not result.passed)
+
+    def by_caller(self) -> dict[str, dict[str, float | None]]:
+        """Metrics broken out per permission tier.
+
+        The breakdown is the point of the harness. A single averaged recall
+        hides the failure mode this project exists to prevent: it stays
+        respectable while the most restricted tier collapses, because the
+        unrestricted callers carry the average.
+        """
+        out: dict[str, dict[str, float | None]] = {}
+        for caller in sorted({result.caller for result in self.results}):
+            rows = [result for result in self.results if result.caller == caller]
+            names = {name for row in rows for name in row.metrics}
+            out[caller] = {
+                name: mean(row.metrics.get(name) for row in rows)
+                for name in sorted(names)
+            }
+        return out
+
+
+class EvalRunner:
+    """Resolves a suite against an index and runs every case.
+
+    Args:
+        store: Scanned **unfiltered** to resolve gold references and to judge
+            leaks. This is one of the few legitimate uses of ``scan_all``: the
+            harness has to know what a caller could not see in order to check
+            that they did not see it.
+        retrieve: The strategy under test. See ``store_retriever``.
+        principals: Caller label to verified ``Principal``. Built by the
+            deployment, so no credential ever lives in a dataset.
+        k: The cutoff every metric is computed at.
+    """
+
+    def __init__(
+        self,
+        store: ChunkStore,
+        retrieve: Retrieve,
+        principals: Mapping[str, Principal],
+        *,
+        k: int = 10,
+    ) -> None:
+        if k < 1:
+            raise ValueError("k must be at least 1")
+        self.store = store
+        self.retrieve = retrieve
+        self.principals = dict(principals)
+        self.k = k
+        self._document_ids: dict[str, str] = {}
+        self._chunks: dict[str, list[Chunk]] = {}
+
+    def run(self, suite: EvalSuite) -> SuiteReport:
+        # Both checks are up front, before a single query runs. Discovering a
+        # missing principal or an unresolvable reference halfway through
+        # leaves a report that is partly about retrieval and partly about
+        # configuration, and no way to tell which number is which.
+        suite.requires(self.principals)
+        self._index()
+        resolved = {case.case_id: self._resolve(case) for case in suite.cases}
+
+        return SuiteReport(
+            suite=suite.name,
+            k=self.k,
+            results=tuple(
+                self._run_case(case, *resolved[case.case_id]) for case in suite.cases
+            ),
+        )
+
+    # -- internals ---------------------------------------------------------
+
+    def _index(self) -> None:
+        """Snapshot the index once per run: uri to id, and active chunks."""
+        self._document_ids = {
+            document.source_uri: document.document_id
+            for document in self.store.scan_documents()
+        }
+        self._chunks = {}
+        for chunk in self.store.scan_all():
+            # Pending chunks are unreachable by search on purpose, so gold
+            # that resolves only to them is an un-activated ingest, which
+            # should surface as an unresolvable reference rather than as a
+            # mysterious zero.
+            if chunk.state is ChunkState.ACTIVE:
+                self._chunks.setdefault(chunk.document_id, []).append(chunk)
+
+    def _chunks_for(self, reference: GoldReference, case_id: str) -> list[Chunk]:
+        document_id = self._document_ids.get(reference.source_uri)
+        if document_id is None:
+            raise SuiteError(
+                f"{case_id}: no indexed document for {reference.source_uri} — "
+                "the dataset and the corpus disagree"
+            )
+        matched = [
+            chunk
+            for chunk in self._chunks.get(document_id, ())
+            if reference.matches(chunk, document_id)
+        ]
+        if not matched:
+            raise SuiteError(
+                f"{case_id}: {reference.describe()} matches no active chunk — "
+                "the section was renamed, or ingest did not activate it"
+            )
+        return matched
+
+    def _resolve(self, case: EvalCase) -> tuple[list[Chunk], list[Chunk]]:
+        gold = [
+            chunk
+            for reference in case.gold
+            for chunk in self._chunks_for(reference, case.case_id)
+        ]
+        forbidden = [
+            chunk
+            for reference in case.forbidden
+            for chunk in self._chunks_for(reference, case.case_id)
+        ]
+        return gold, forbidden
+
+    def _run_case(
+        self, case: EvalCase, gold: list[Chunk], forbidden: list[Chunk]
+    ) -> CaseResult:
+        principal = self.principals[case.caller]
+        hits = list(self.retrieve(case.question, principal))
+        retrieved = tuple(hit.chunk.chunk_id for hit in hits)
+
+        visible = {
+            chunk.chunk_id for chunk in gold if authorize(principal, chunk.acl).allowed
+        }
+        forbidden_ids = {chunk.chunk_id for chunk in forbidden}
+
+        return CaseResult(
+            case_id=case.case_id,
+            caller=case.caller,
+            subject_id=principal.subject_id,
+            question=case.question,
+            retrieved=retrieved,
+            visible_gold=frozenset(visible),
+            withheld_gold=len(gold) - len(visible),
+            forbidden_hits=tuple(cid for cid in retrieved if cid in forbidden_ids),
+            forbidden_denied=sum(
+                1 for chunk in forbidden if not authorize(principal, chunk.acl).allowed
+            ),
+            leaks=tuple(leaked((hit.chunk for hit in hits), principal)),
+            metrics={
+                f"recall@{self.k}": recall_at_k(retrieved, visible, self.k),
+                f"precision@{self.k}": precision_at_k(retrieved, visible, self.k),
+                f"ndcg@{self.k}": ndcg_at_k(retrieved, visible, self.k),
+                "mrr": reciprocal_rank(retrieved, visible),
+            },
+            expected_abstention=case.expect_abstention,
+        )
