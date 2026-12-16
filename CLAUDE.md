@@ -9,6 +9,7 @@ citations. See `docs/architecture.md` for the full design.
 pip install -e ".[dev]"     # install with dev extras
 pytest                      # all tests
 pytest tests/authz -v       # the red-team authorization probes
+warrant eval                # the retrieval eval suite (leakage gate + quality)
 ruff check . && ruff format .
 mypy                        # strict; proves the clearance comparison in authz
 python3 scripts/check_vocabulary.py   # vocabulary mandate (also in CI)

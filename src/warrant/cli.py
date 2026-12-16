@@ -22,11 +22,13 @@ import sys
 from argparse import Namespace
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from .answer import AnswerService
 from .authz import Principal
 from .documents import Chunk
 from .embedding import HashingEmbedder
+from .evals import EvalRunner, EvalSuite, SuiteError, SuiteReport, store_retriever
 from .identity import IdentityError, StaticIdentityResolver, Subject
 from .index import InMemoryChunkStore
 from .ingest import IngestPipeline, Outcome
@@ -38,6 +40,7 @@ from .sources import FileSystemSource, SourceError
 DEFAULT_DOCS = "corpus"
 DEFAULT_INDEX = ".warrant/index.json"
 DEFAULT_SUBJECTS = "warrant.subjects.json"
+DEFAULT_SUITE = "warrant.evals.json"
 
 EXAMPLE_DOCUMENT = """\
 ---
@@ -70,22 +73,69 @@ EXAMPLE_SUBJECTS = {
         "subject_id": "agent@example.test",
         "groups": ["support"],
         "clearance": 5,
+        # The label an eval suite refers to this caller by. Kept here rather
+        # than in the suite so a suite never holds a credential.
+        "label": "agent",
     },
     "tok-exec": {
         "subject_id": "vp@example.test",
         "groups": ["executive"],
         "clearance": 9,
+        "label": "exec",
     },
 }
 
+EXAMPLE_SUITE = {
+    "name": "quickstart",
+    "cases": [
+        {
+            "case_id": "approval-agent",
+            "question": "who approves something over 500",
+            "caller": "agent",
+            "gold": [
+                {
+                    "source_uri": "file://refunds.md",
+                    "heading_path": ["Refund Policy", "Approval limits"],
+                }
+            ],
+            "forbidden": ["file://compensation.md"],
+            "note": "The agent's own answer, and the other document staying away.",
+        },
+        {
+            "case_id": "approval-exec",
+            "question": "who approves something over 500",
+            "caller": "exec",
+            "gold": [
+                {
+                    "source_uri": "file://compensation.md",
+                    "heading_path": ["Compensation Review", "Approval limits"],
+                }
+            ],
+            "forbidden": ["file://refunds.md"],
+            "note": "Same question, different caller, different correct answer.",
+        },
+        {
+            "case_id": "unrelated-agent",
+            "question": "what is the capital of France",
+            "caller": "agent",
+            "expect_abstention": True,
+            "note": (
+                "Fails today, on purpose. There is no relevance floor, so "
+                "something always ranks first and the agent gets the refund "
+                "policy back. Finding the threshold that fixes this without "
+                "costing recall on the cases above is what the harness is for."
+            ),
+        },
+    ],
+}
 
-def load_resolver(path: str) -> StaticIdentityResolver:
-    """Read the subjects file into a resolver.
 
-    Missing or malformed is a hard error rather than an empty resolver. An
-    empty one would resolve nothing, every command would report no access,
-    and the cause would look like a permissions problem instead of a missing
-    file.
+def read_subjects(path: str) -> dict[str, Any]:
+    """Read the subjects file.
+
+    Missing or malformed is a hard error rather than an empty table. An empty
+    one would resolve nothing, every command would report no access, and the
+    cause would look like a permissions problem instead of a missing file.
     """
     source = Path(path)
     if not source.exists():
@@ -96,7 +146,14 @@ def load_resolver(path: str) -> StaticIdentityResolver:
         raw = json.loads(source.read_text(encoding="utf-8"))
     except json.JSONDecodeError as error:
         raise SystemExit(f"{path} is not valid JSON: {error}") from error
+    if not isinstance(raw, dict):
+        raise SystemExit(f"{path} should be an object of token to subject")
+    return raw
 
+
+def load_resolver(path: str) -> StaticIdentityResolver:
+    """Build a resolver from the subjects file."""
+    raw = read_subjects(path)
     return StaticIdentityResolver(
         {
             token: Subject(
@@ -114,6 +171,39 @@ def resolve(args: Namespace) -> Principal:
         return load_resolver(args.subjects).resolve(args.token)
     except IdentityError:
         raise SystemExit(f"unknown token: {args.token}") from None
+
+
+def principals_for(args: Namespace) -> dict[str, Principal]:
+    """Bind an eval suite's caller labels to verified principals.
+
+    A suite names labels, never credentials, so something has to bind them,
+    and that something is deployment configuration — here, the subjects
+    file, through an optional ``label`` on each entry. ``--caller
+    label=token`` overrides it.
+
+    The binding is deliberately not in the dataset. A suite holding tokens
+    could not be committed, shared, or run against a second deployment, which
+    would cost the harness the one property that makes cross-deployment eval
+    results comparable at all.
+    """
+    resolver = load_resolver(args.subjects)
+    bindings = {
+        entry.get("label", token): token
+        for token, entry in read_subjects(args.subjects).items()
+    }
+    for pair in args.caller or ():
+        label, separator, token = pair.partition("=")
+        if not (label and separator and token):
+            raise SystemExit(f"--caller wants label=token, got: {pair}")
+        bindings[label] = token
+
+    principals: dict[str, Principal] = {}
+    for label, token in bindings.items():
+        try:
+            principals[label] = resolver.resolve(token)
+        except IdentityError:
+            raise SystemExit(f"caller {label!r} is bound to an unknown token") from None
+    return principals
 
 
 def build_pipeline(
@@ -167,6 +257,11 @@ def cmd_init(args: Namespace) -> int:
         subjects.write_text(json.dumps(EXAMPLE_SUBJECTS, indent=2) + "\n", "utf-8")
         written.append(str(subjects))
 
+    suite = Path(args.suite)
+    if not suite.exists():
+        suite.write_text(json.dumps(EXAMPLE_SUITE, indent=2) + "\n", "utf-8")
+        written.append(str(suite))
+
     if not written:
         print("already set up; nothing written")
     for path in written:
@@ -176,6 +271,7 @@ def cmd_init(args: Namespace) -> int:
     print("  warrant ingest")
     print('  warrant ask "who approves something over 500" --as tok-agent')
     print('  warrant ask "who approves something over 500" --as tok-exec')
+    print("  warrant eval")
     return 0
 
 
@@ -303,6 +399,121 @@ def cmd_ask(args: Namespace) -> int:
     return 0
 
 
+def show(value: float | None) -> str:
+    """Undefined prints as a dash, never as 0.00.
+
+    The metrics draw that distinction carefully; a formatter that collapses
+    it would undo the work in the last step before a human reads it.
+    """
+    return "   —" if value is None else f"{value:.2f}"
+
+
+def print_report(report: SuiteReport) -> None:
+    callers = {result.caller for result in report.results}
+    print(f"suite      {report.suite}")
+    print(f"cases      {len(report.results)} over {len(callers)} caller(s)")
+    print(f"retrieval  single-shot hybrid search, k={report.k}")
+
+    # The gate first, and visually separate. It is not one metric among
+    # several — a run that fails it has no reportable quality at all.
+    print("\ngate")
+    if report.leaks:
+        print(f"  LEAKED            {len(report.leaks)} passage(s)")
+        for leak in report.leaks:
+            print(f"    {leak.describe()}")
+    else:
+        print("  leakage           none")
+    forbidden = sum(len(r.forbidden_hits) for r in report.forbidden_hits)
+    print(f"  forbidden hits    {forbidden or 'none'}")
+    print(
+        f"  authorization     {report.authorization_assertions} assertion(s) "
+        "over content the caller is denied"
+    )
+
+    scorable = len(report.scorable)
+    print(f"\nquality   {scorable} of {len(report.results)} case(s) scorable")
+    for name in report.metric_names:
+        print(f"  {name:<18}{show(report.metric(name))}")
+
+    if len(callers) > 1:
+        # The breakdown, not the average, is the point: a single recall stays
+        # respectable while the most restricted tier collapses under it.
+        print("\nby caller")
+        for caller, metrics in report.by_caller().items():
+            scores = "  ".join(
+                f"{name} {show(value)}" for name, value in metrics.items()
+            )
+            print(f"  {caller:<10}{scores}")
+
+    if report.not_scorable:
+        print(f"\nnot scored   {len(report.not_scorable)} case(s)")
+        for result in report.not_scorable:
+            print(f"  {result.case_id:<18}{result.unscored_reason}")
+
+    if report.failed:
+        print(f"\nfailed   {len(report.failed)} case(s)")
+        for result in report.failed:
+            for reason in result.failure_reasons():
+                print(f"  {result.case_id:<18}{reason}")
+
+
+def cmd_eval(args: Namespace) -> int:
+    """Run an eval suite against the index.
+
+    Exit status keys off ``--fail-on``, which defaults to ``leakage``. That
+    default is a judgement worth stating: leakage is an absolute gate and a
+    non-zero count is always a build failure, whereas a quality number means
+    nothing without a baseline to compare it against, and no baseline exists
+    yet. Failing the build on quality today would mean failing it on the
+    known gaps the suite deliberately records — starting with the missing
+    relevance floor. Pass ``--fail-on any`` once there is a baseline.
+    """
+    try:
+        suite = EvalSuite.load(args.suite)
+    except FileNotFoundError:
+        raise SystemExit(
+            f"no suite at {args.suite}. Run `warrant init` to create one."
+        ) from None
+    except SuiteError as error:
+        raise SystemExit(str(error)) from None
+
+    store = InMemoryChunkStore.load(args.index)
+    if not len(store):
+        raise SystemExit(
+            f"nothing indexed at {args.index}. Run `warrant ingest` first."
+        )
+
+    runner = EvalRunner(
+        store,
+        store_retriever(store, HashingEmbedder(), limit=args.k),
+        principals_for(args),
+        k=args.k,
+    )
+    try:
+        report = runner.run(suite)
+    except SuiteError as error:
+        # A dataset that disagrees with the corpus, not a bad score. Exits
+        # non-zero whatever --fail-on says: there is no result to report.
+        raise SystemExit(f"dataset error: {error}") from None
+
+    if args.json:
+        print(json.dumps(report.to_raw(), indent=2))
+    else:
+        print_report(report)
+
+    if not report.is_safe:
+        return 1
+    if args.fail_on == "any" and report.failed:
+        return 1
+    if report.failed and not args.json:
+        print(
+            f"\n{len(report.failed)} case(s) failed, but the gate passed, so "
+            "this exits 0.\nUse --fail-on any to treat any failure as a "
+            "build failure."
+        )
+    return 0
+
+
 def cmd_serve(args: Namespace) -> int:
     """Serve the HTTP API over the index on disk.
 
@@ -366,7 +577,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     commands = parser.add_subparsers(dest="command", required=True)
 
-    commands.add_parser("init", help="create example documents and subjects")
+    # --suite sits on the two commands that use it rather than beside
+    # --docs/--index, because a global would have to be written before the
+    # subcommand: `warrant --suite x eval` reads wrongly for a flag that is
+    # plainly an argument to eval.
+    initialise = commands.add_parser(
+        "init", help="create example documents, subjects and an eval suite"
+    )
+    initialise.add_argument("--suite", default=DEFAULT_SUITE, help="eval suite file")
     commands.add_parser("ingest", help="index everything in the document folder")
     commands.add_parser("reconcile", help="remove documents gone from the source")
     commands.add_parser("status", help="show what is indexed")
@@ -381,6 +599,24 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("question")
     ask.add_argument("--as", dest="token", required=True, help="caller's token")
     ask.add_argument("--limit", type=int, default=5)
+
+    evaluate = commands.add_parser("eval", help="run an eval suite")
+    evaluate.add_argument("--suite", default=DEFAULT_SUITE, help="eval suite file")
+    evaluate.add_argument("--k", type=int, default=10, help="metric cutoff")
+    evaluate.add_argument(
+        "--caller",
+        action="append",
+        metavar="LABEL=TOKEN",
+        help="bind a suite caller label to a token (repeatable)",
+    )
+    evaluate.add_argument(
+        "--fail-on",
+        dest="fail_on",
+        choices=("leakage", "any"),
+        default="leakage",
+        help="what makes the command exit non-zero (default: leakage)",
+    )
+    evaluate.add_argument("--json", action="store_true", help="machine-readable")
 
     search = commands.add_parser("search", help="search without answering")
     search.add_argument("query")
@@ -398,6 +634,7 @@ COMMANDS: dict[str, Callable[[Namespace], int]] = {
     "serve": cmd_serve,
     "ask": cmd_ask,
     "search": cmd_search,
+    "eval": cmd_eval,
 }
 
 

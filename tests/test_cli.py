@@ -308,3 +308,146 @@ def test_serve_builds_an_app_that_enforces_permissions(project, monkeypatch):
     assert all("Refund Policy" not in c["locator"] for c in executive["citations"]), (
         "the executive is not in support and must not see the refund policy"
     )
+
+
+# --- eval ------------------------------------------------------------------
+
+
+def ready(project, capsys=None) -> None:
+    """A project with a corpus, a suite, and an index built from them.
+
+    Drains captured output when given capsys, so an assertion about eval's
+    own output cannot pass on something init or ingest printed.
+    """
+    run("init")
+    run("ingest")
+    if capsys is not None:
+        capsys.readouterr()
+
+
+def test_init_writes_a_starter_suite(project):
+    run("init")
+    suite = json.loads((project / "warrant.evals.json").read_text())
+    assert suite["name"] == "quickstart"
+    assert [case["caller"] for case in suite["cases"]] == ["agent", "exec", "agent"]
+
+
+def test_the_starter_suite_holds_no_credentials(project):
+    """A suite with tokens in it could not be committed or shared, which
+    costs the harness the property that makes results comparable."""
+    run("init")
+    text = (project / "warrant.evals.json").read_text()
+    subjects = json.loads((project / "warrant.subjects.json").read_text())
+    assert all(token not in text for token in subjects)
+
+
+def test_eval_runs_the_starter_suite(project, capsys):
+    ready(project, capsys)
+    assert run("eval") == 0
+
+    out = capsys.readouterr().out
+    assert "leakage           none" in out
+    assert "recall@10         1.00" in out
+
+
+def test_eval_breaks_quality_out_per_caller(project, capsys):
+    """The number that matters. An average hides a collapsed tier."""
+    ready(project, capsys)
+    run("eval")
+    out = capsys.readouterr().out
+    assert "by caller" in out
+    assert "agent" in out and "exec" in out
+
+
+def test_eval_reports_a_known_gap_without_failing_the_build(project, capsys):
+    """No relevance floor, so the abstention case fails. The gate passed, so
+    the command still exits 0 — see cmd_eval on why that is the default."""
+    ready(project, capsys)
+    assert run("eval") == 0
+    out = capsys.readouterr().out
+    assert "expected abstention" in out
+    assert "the gate passed, so this exits 0" in out
+
+
+def test_fail_on_any_makes_a_quality_failure_a_build_failure(project):
+    ready(project)
+    assert run("eval", "--fail-on", "any") == 1
+
+
+def test_eval_does_not_call_a_case_without_gold_withheld(project, capsys):
+    """An abstention case has no gold, so "gold correctly withheld" would be
+    a claim about zero passages."""
+    ready(project, capsys)
+    run("eval")
+    out = capsys.readouterr().out
+    assert "no gold to score" in out
+    assert "withheld" not in out
+
+
+def test_eval_emits_json_for_a_machine(project, capsys):
+    ready(project, capsys)
+    assert run("eval", "--json") == 0
+
+    report = json.loads(capsys.readouterr().out)
+    assert report["safe"] is True
+    assert report["counts"]["cases"] == 3
+    assert report["metrics"]["recall@10"] == 1.0
+    assert {case["case_id"] for case in report["cases"]} == {
+        "approval-agent",
+        "approval-exec",
+        "unrelated-agent",
+    }
+
+
+def test_eval_json_omits_the_exit_note(project, capsys):
+    """The note is for a reader; it would break a JSON parser."""
+    ready(project, capsys)
+    run("eval", "--json")
+    assert "the gate passed" not in capsys.readouterr().out
+
+
+def test_eval_without_an_index_says_to_ingest(project):
+    run("init")
+    with pytest.raises(SystemExit, match="warrant ingest"):
+        run("eval")
+
+
+def test_eval_without_a_suite_says_to_init(project):
+    ready(project)
+    with pytest.raises(SystemExit, match="Run `warrant init`"):
+        run("eval", "--suite", "nope.json")
+
+
+def test_a_renamed_section_is_a_dataset_error_not_a_zero_score(project, capsys):
+    ready(project, capsys)
+    suite = json.loads((project / "warrant.evals.json").read_text())
+    suite["cases"][0]["gold"][0]["heading_path"] = ["Refund Policy", "Renamed"]
+    (project / "custom.json").write_text(json.dumps(suite))
+
+    with pytest.raises(SystemExit, match="matches no active chunk"):
+        run("eval", "--suite", "custom.json")
+
+
+def test_a_caller_label_can_be_bound_explicitly(project, capsys):
+    ready(project, capsys)
+    assert run("eval", "--caller", "agent=tok-agent") == 0
+
+
+def test_a_malformed_caller_binding_is_rejected(project):
+    ready(project)
+    with pytest.raises(SystemExit, match="label=token"):
+        run("eval", "--caller", "agent")
+
+
+def test_a_caller_bound_to_an_unknown_token_is_rejected(project):
+    ready(project)
+    with pytest.raises(SystemExit, match="unknown token"):
+        run("eval", "--caller", "agent=tok-nope")
+
+
+def test_the_cutoff_reaches_the_metric_names(project, capsys):
+    ready(project, capsys)
+    run("eval", "--k", "3", "--json")
+    report = json.loads(capsys.readouterr().out)
+    assert report["k"] == 3
+    assert "recall@3" in report["metrics"]

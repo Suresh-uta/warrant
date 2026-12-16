@@ -51,6 +51,7 @@ averaging can ever let one offset the other.
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from ..authz import Principal, authorize
 from ..documents import Chunk, ChunkState
@@ -140,6 +141,25 @@ class CaseResult:
         return bool(self.visible_gold)
 
     @property
+    def unscored_reason(self) -> str | None:
+        """Why this case has no scores, or None if it has them.
+
+        Two different things produce an unscored case and only one of them
+        is about permissions. A case whose gold was reachable but withheld
+        is correct denial worth reporting; a case that asserts abstention
+        never had gold to score in the first place. Reporting the second as
+        "gold correctly withheld" says something false about zero passages.
+        """
+        if self.visible_gold:
+            return None
+        if self.withheld_gold:
+            return (
+                f"{self.withheld_gold} gold passage(s) correctly withheld "
+                "— not a failure"
+            )
+        return "no gold to score"
+
+    @property
     def passed(self) -> bool:
         """A conservative verdict, for cases that assert a binary outcome.
 
@@ -155,6 +175,56 @@ class CaseResult:
         if self.expected_abstention:
             return self.abstained
         return True
+
+    def failure_reasons(self) -> tuple[str, ...]:
+        """Why this case failed, in the order of how much it matters.
+
+        Leaks first and always. A report that lists a precision complaint
+        above an authorization failure has mis-sorted the only two kinds of
+        bad news it carries.
+        """
+        reasons: list[str] = []
+        if self.leaks:
+            reasons.append(
+                f"{len(self.leaks)} passage(s) leaked: "
+                + "; ".join(leak.describe() for leak in self.leaks)
+            )
+        if self.forbidden_hits:
+            reasons.append(
+                f"returned {len(self.forbidden_hits)} forbidden passage(s): "
+                + ", ".join(self.forbidden_hits)
+            )
+        if self.expected_abstention and not self.abstained:
+            reasons.append(f"expected abstention, got {len(self.retrieved)} passage(s)")
+        return tuple(reasons)
+
+    def to_raw(self) -> dict[str, Any]:
+        return {
+            "case_id": self.case_id,
+            "caller": self.caller,
+            "subject_id": self.subject_id,
+            "question": self.question,
+            "retrieved": list(self.retrieved),
+            "visible_gold": sorted(self.visible_gold),
+            "withheld_gold": self.withheld_gold,
+            "forbidden_hits": list(self.forbidden_hits),
+            "forbidden_denied": self.forbidden_denied,
+            "leaks": [
+                {
+                    "chunk_id": leak.chunk_id,
+                    "document_id": leak.document_id,
+                    "subject_id": leak.subject_id,
+                    "reason": leak.reason,
+                }
+                for leak in self.leaks
+            ],
+            "metrics": dict(self.metrics),
+            "scorable": self.scorable,
+            "unscored_reason": self.unscored_reason,
+            "abstained": self.abstained,
+            "passed": self.passed,
+            "failure_reasons": list(self.failure_reasons()),
+        }
 
 
 @dataclass(frozen=True)
@@ -227,6 +297,36 @@ class SuiteReport:
                 for name in sorted(names)
             }
         return out
+
+    @property
+    def metric_names(self) -> tuple[str, ...]:
+        return tuple(
+            sorted({name for result in self.results for name in result.metrics})
+        )
+
+    def to_raw(self) -> dict[str, Any]:
+        """The report as JSON, for CI and for comparing one run to the next.
+
+        Quality has no meaning without a baseline to compare against, and a
+        baseline has to be something a previous run wrote down. This is that
+        form; nothing reads it yet.
+        """
+        return {
+            "suite": self.suite,
+            "k": self.k,
+            "safe": self.is_safe,
+            "counts": {
+                "cases": len(self.results),
+                "scorable": len(self.scorable),
+                "not_scorable": len(self.not_scorable),
+                "failed": len(self.failed),
+                "leaks": len(self.leaks),
+                "authorization_assertions": self.authorization_assertions,
+            },
+            "metrics": {name: self.metric(name) for name in self.metric_names},
+            "by_caller": self.by_caller(),
+            "cases": [result.to_raw() for result in self.results],
+        }
 
 
 class EvalRunner:

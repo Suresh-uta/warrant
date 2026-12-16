@@ -5,7 +5,8 @@
 > Status: early, and usable end to end. Ingest a folder, ask a question, get a
 > cited answer that only draws on documents the caller may read. Runs with no
 > cloud account; Bedrock and OpenSearch adapters are there when you want them.
-> **Not yet evaluated** — see [Honest limitations](#honest-limitations).
+> Measurable now, but **not yet measured at any scale** — see
+> [Honest limitations](#honest-limitations).
 
 Most RAG systems assume every document is equally readable by every user. That
 holds for a public docs site and breaks the moment the same pipeline points at
@@ -179,6 +180,71 @@ Public is explicit: `allowed_groups: ["*"]`. An ACL naming no groups is treated
 as malformed metadata and denied — a forgotten field yields an invisible
 document, never an exposed one.
 
+## Measuring it
+
+```sh
+warrant eval
+```
+
+```
+suite      quickstart
+cases      3 over 2 caller(s)
+retrieval  single-shot hybrid search, k=10
+
+gate
+  leakage           none
+  forbidden hits    none
+  authorization     2 assertion(s) over content the caller is denied
+
+quality   2 of 3 case(s) scorable
+  mrr               1.00
+  ndcg@10           1.00
+  precision@10      1.00
+  recall@10         1.00
+
+by caller
+  agent     mrr 1.00  ndcg@10 1.00  precision@10 1.00  recall@10 1.00
+  exec      mrr 1.00  ndcg@10 1.00  precision@10 1.00  recall@10 1.00
+
+not scored   1 case(s)
+  unrelated-agent   no gold to score
+
+failed   1 case(s)
+  unrelated-agent   expected abstention, got 1 passage(s)
+
+1 case(s) failed, but the gate passed, so this exits 0.
+Use --fail-on any to treat any failure as a build failure.
+```
+
+An ordinary retrieval eval maps a question to its relevant passages. That
+cannot express this system, where the relevant set depends on **who asked** —
+a retriever returning the union of two callers' correct answers would score
+perfectly while being the exact bug this project exists to prevent. So a case
+is one question asked as one caller, and gold is intersected with what that
+caller may read before anything is scored.
+
+Three things that follow, and are easy to get wrong:
+
+- **Leakage is a gate, not a metric.** It is not averaged or traded against
+  recall; a run above zero has no reportable quality at all. It is judged by
+  `authorize` against each returned passage's own rule, never by the filter
+  that returned it — if the filter is wrong, a check reusing it agrees.
+- **The per-caller breakdown is the point.** A single averaged recall stays
+  respectable while the most restricted tier collapses underneath it.
+- **Undefined is not zero.** A caller whose gold is entirely withheld is not
+  scored at all. Counting that as a miss would make correct denial look like
+  bad retrieval, which is the artifact the whole design avoids.
+
+The last case fails on purpose. There is no relevance floor, so something
+always ranks first and the agent gets the refund policy back when asked about
+France. Finding the threshold that fixes it without costing recall on the
+cases above is what the harness is for.
+
+Suites are JSON, and name callers by **label** rather than by credential, so
+they can be committed and run against another deployment. `warrant.subjects.json`
+binds the labels; `--caller label=token` overrides. `--json` emits the report
+for CI or for comparing one run against the next.
+
 ## What's built
 
 | | |
@@ -195,7 +261,8 @@ document, never an exposed one.
 | **answer** | citations, computed staleness warnings, groundedness check |
 | **ingest** | idempotent pipeline, safe permission updates, reconciliation |
 | **api** | FastAPI surface |
-| **cli** | `warrant init / ingest / ask / search / status / reconcile / serve` |
+| **evals** | per-caller dataset, ranking metrics, leakage gate, runner |
+| **cli** | `init / ingest / ask / search / status / reconcile / serve / eval` |
 
 ## Adapters
 
@@ -212,9 +279,14 @@ never need credentials.
 
 ## Honest limitations
 
-- **No eval harness yet.** Which means no measured recall, and two open
-  questions that should not be settled by argument: whether Titan or Cohere
-  embeddings retrieve better, and where a relevance threshold belongs.
+- **The eval harness has no corpus worth the name.** It runs, and the
+  quickstart suite is three cases over two documents, which proves the
+  machinery rather than the retrieval. Two questions stay open until it is
+  pointed at something real: whether Titan or Cohere embeddings retrieve
+  better, and where a relevance threshold belongs.
+- **No baseline to regress against.** `warrant eval --json` writes the shape a
+  baseline would take; nothing stores or compares one yet, which is why
+  `--fail-on` defaults to leakage rather than to any quality drop.
 - **No relevance floor.** A caller searching for something unrelated still gets
   their own documents back, because something always ranks first.
 - **PDF tables are detected by whitespace.** Good enough for aligned columns,
@@ -226,7 +298,8 @@ never need credentials.
 
 ## Roadmap
 
-- [ ] Eval harness — recall per permission tier, and the two questions above
+- [ ] An eval corpus big enough to answer the two questions above
+- [ ] Stored baselines, so a quality regression can fail a build
 - [ ] Postgres/pgvector store
 - [ ] Zero-downtime reindex: build alongside, evaluate, swap the alias
 - [ ] Reranking between retrieval and answering
