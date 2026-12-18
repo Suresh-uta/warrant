@@ -65,3 +65,44 @@ jobs:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
       - run: pytest tests/authz -v
+
+  evals:
+    # The leakage gate, run the way this project's integration bugs were
+    # actually found: build a wheel, install it alone in a clean environment,
+    # and drive the command from outside the repo with no source tree on the
+    # path. Unit tests passed through all three of them — a console script
+    # that could not start, parsers unreachable from a folder, and an API no
+    # route could reach. So this job is as much about the install as the eval.
+    #
+    # It also proves the base package has no dependencies: nothing but the
+    # wheel is installed, and the whole quickstart has to work on it.
+    #
+    # The quickstart is run verbatim for a second reason: the README's output
+    # has been wrong three times, and every one was caught by running it
+    # rather than by reading it.
+    #
+    # Exit status keys off leakage, not quality. The quickstart suite carries
+    # a case that fails on purpose — there is no relevance floor yet — and
+    # there is no stored baseline to judge a quality number against. The
+    # report is printed either way so a reviewer can read the numbers even
+    # when the gate is green.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install build
+      - run: python -m build --wheel
+      - name: Install the wheel on its own
+        run: |
+          python -m venv /tmp/clean
+          /tmp/clean/bin/pip install dist/*.whl
+      - name: Run the quickstart and evaluate, from outside the repo
+        run: |
+          mkdir -p /tmp/eval-run && cd /tmp/eval-run
+          /tmp/clean/bin/warrant init
+          /tmp/clean/bin/warrant ingest
+          /tmp/clean/bin/warrant ask "who approves something over 500" --as tok-agent
+          /tmp/clean/bin/warrant ask "who approves something over 500" --as tok-exec
+          /tmp/clean/bin/warrant eval

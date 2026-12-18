@@ -240,6 +240,12 @@ always ranks first and the agent gets the refund policy back when asked about
 France. Finding the threshold that fixes it without costing recall on the
 cases above is what the harness is for.
 
+CI runs this on every push, from a wheel installed alone in a clean
+environment and driven from outside the repo — which is how the three
+integration bugs this project has shipped were each found. The leakage gate
+is what fails the build; quality is printed for a reader, because there is no
+stored baseline to compare it against yet.
+
 Suites are JSON, and name callers by **label** rather than by credential, so
 they can be committed and run against another deployment. `warrant.subjects.json`
 binds the labels; `--caller label=token` overrides. `--json` emits the report
