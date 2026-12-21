@@ -34,7 +34,7 @@ it has.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from ..index import SearchHit
 
@@ -89,3 +89,111 @@ class Reranker(ABC):
         cannot tell a passage that ranked badly from one that was never
         offered.
         """
+
+
+def normalize(values: Mapping[str, float]) -> dict[str, float]:
+    """Min-max each score into 0..1 across the candidate set.
+
+    Needed because the two legs are not on one scale: BM25 is unbounded and
+    corpus-dependent, cosine similarity sits in a fixed range. Adding them
+    raw would let the keyword leg's units decide the weighting.
+
+    What this does **not** give you is a relevance floor. Normalising within
+    the candidate set forces the best candidate to 1.0 however bad it is, so
+    a threshold on these numbers would mean something different for every
+    query. An absolute floor needs calibration against a real corpus, which
+    is still the eval harness's job.
+    """
+    if not values:
+        return {}
+    low, high = min(values.values()), max(values.values())
+    span = high - low
+    if span == 0:
+        # Every candidate scored alike on this leg, so the leg separates
+        # nothing. Giving them all 1.0 leaves the ordering to the other leg
+        # and to the incoming fused order, rather than inventing a split.
+        return {key: 1.0 for key in values}
+    return {key: (value - low) / span for key, value in values.items()}
+
+
+class ScoreBlendReranker(Reranker):
+    """Reorders by the per-leg scores that rank fusion discarded.
+
+    Not a cross-encoder — it adds no model and no network, and it is the
+    local default for the same reason every other adapter has a deterministic
+    stand-in: tests must never need credentials. What it recovers is real
+    information that fusion drops, which is why ``SearchHit`` carries the leg
+    scores at all.
+
+    Args:
+        keyword_weight: How much of the blend comes from the keyword leg,
+            0 to 1. The default splits it evenly. See below for why it is
+            still 0.5 despite a probe that favours something higher.
+
+    On not tuning the weight yet
+    ----------------------------
+    A four-question probe over a synthetic corpus put the right passage
+    first at a weight of 0.75 and 1.0, and reproduced fusion's order — wrong
+    top hit included — at 0.5 and below. That looks like an argument for
+    weighting the keyword leg more heavily. It is not one, for a reason that
+    applies to every eval run with the local defaults:
+
+    ``HashingEmbedder`` has no semantics. Its similarity is hash-collision
+    noise, so the vector leg contributes nothing but a deterministic
+    shuffle, and *any* shift of weight onto the keyword leg will appear to
+    help. The result measures the stand-in, not the ranking strategy. With a
+    real embedding model the balance could invert.
+
+    So the weight stays at the uninformative midpoint until the harness has
+    been run against real embeddings on a real corpus, which is one of the
+    two open questions the README names.
+    """
+
+    def __init__(self, *, keyword_weight: float = 0.5) -> None:
+        if not 0.0 <= keyword_weight <= 1.0:
+            raise ValueError("keyword_weight must be between 0 and 1")
+        self.keyword_weight = keyword_weight
+
+    def rerank(self, query: str, hits: Sequence[SearchHit]) -> list[SearchHit]:
+        if len(hits) < 2:
+            return list(hits)
+
+        keyword = normalize(
+            {
+                hit.chunk.chunk_id: hit.keyword_score
+                for hit in hits
+                if hit.keyword_score is not None
+            }
+        )
+        vector = normalize(
+            {
+                hit.chunk.chunk_id: hit.vector_score
+                for hit in hits
+                if hit.vector_score is not None
+            }
+        )
+
+        def blended(hit: SearchHit) -> float:
+            # A missing leg score is a genuine zero for that leg: the chunk
+            # was not a result of it. For the keyword leg that is the common
+            # case — a chunk found only semantically shares no query term —
+            # and treating it as absent instead would quietly promote every
+            # chunk the keyword leg never saw.
+            chunk_id = hit.chunk.chunk_id
+            return self.keyword_weight * keyword.get(chunk_id, 0.0) + (
+                1.0 - self.keyword_weight
+            ) * vector.get(chunk_id, 0.0)
+
+        scored = [
+            SearchHit(
+                chunk=hit.chunk,
+                score=blended(hit),
+                keyword_score=hit.keyword_score,
+                vector_score=hit.vector_score,
+            )
+            for hit in hits
+        ]
+        # A stable sort, so candidates the blend cannot separate keep the
+        # order fusion gave them. Fusion already broke those ties on two
+        # legs' agreement, which is better evidence than anything left here.
+        return sorted(scored, key=lambda hit: -hit.score)

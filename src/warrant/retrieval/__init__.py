@@ -4,16 +4,18 @@
 See ``iterative.py`` for what the loop can change (what is searched for) and
 what it cannot (who is asking).
 
-``rerank`` carries out the version de-duplication ADR 0003 depends on, and
-defines the interface a reranker implements.
+``rerank`` reorders candidates once they are found, and carries out the
+version de-duplication ADR 0003 depends on.
 """
 
 from .iterative import IterativeRetriever, RetrievalResult
-from .rerank import Reranker, dedupe_versions
+from .rerank import Reranker, ScoreBlendReranker, dedupe_versions, normalize
 
 __all__ = [
     "IterativeRetriever",
     "Reranker",
     "RetrievalResult",
+    "ScoreBlendReranker",
     "dedupe_versions",
+    "normalize",
 ]

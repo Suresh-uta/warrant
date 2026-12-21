@@ -290,6 +290,12 @@ never need credentials.
   machinery rather than the retrieval. Two questions stay open until it is
   pointed at something real: whether Titan or Cohere embeddings retrieve
   better, and where a relevance threshold belongs.
+- **An eval run on the local defaults measures the plumbing, not the
+  ranking.** `HashingEmbedder` has no semantics — its similarity is
+  hash-collision noise — so the vector leg contributes a deterministic
+  shuffle and any change that favours the keyword leg will look like an
+  improvement. Numbers from a default run say the system works end to end,
+  and nothing about retrieval quality.
 - **No baseline to regress against.** `warrant eval --json` writes the shape a
   baseline would take; nothing stores or compares one yet, which is why
   `--fail-on` defaults to leakage rather than to any quality drop.
