@@ -21,7 +21,7 @@ from ..documents import Document
 from ..embedding import EmbeddingProvider
 from ..index import ChunkStore, SearchHit
 from ..llm import LanguageModel
-from ..retrieval import IterativeRetriever
+from ..retrieval import IterativeRetriever, dedupe_versions
 from .grounding import groundedness
 from .models import Answer, Citation
 
@@ -162,9 +162,7 @@ class AnswerService:
 
     def _retrieve(self, question: str, principal: Principal) -> list[_Passage]:
         if self.retriever is not None:
-            hits = list(self.retriever.retrieve(question, principal=principal).hits)[
-                : self.max_passages
-            ]
+            hits = list(self.retriever.retrieve(question, principal=principal).hits)
         else:
             hits = self.store.search(
                 principal=principal,
@@ -172,6 +170,14 @@ class AnswerService:
                 query_vector=self.embedder.embed_query(question),
                 limit=self.max_passages,
             )
+
+        # ADR 0003 says the superseded version is removed "at rerank time".
+        # Read literally that couples the fix to an optional component, and
+        # there is no reranker on this path — so an updated document would
+        # be cited twice, for as long as both versions are active. The
+        # window is brief, but it is brief on every edit, and the ADR traded
+        # it away on the promise that something cleaned it up.
+        hits = dedupe_versions(hits)[: self.max_passages]
         # One lookup per distinct document rather than per hit; a long answer
         # usually cites several chunks of the same document.
         documents: dict[str, Document | None] = {}

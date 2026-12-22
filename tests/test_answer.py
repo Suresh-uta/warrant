@@ -228,3 +228,51 @@ def test_document_text_cannot_close_its_own_passage_block():
 
     assert user.count("</passage>") == 1  # only the one we wrote
     assert "&lt;/passage" in user
+
+
+# --- version de-duplication ------------------------------------------------
+
+
+def store_with_two_versions() -> InMemoryChunkStore:
+    """One document mid-update: both versions briefly active.
+
+    The window ADR 0003 accepts. Built by hand because the ingest pipeline
+    closes it immediately, and what needs testing is what a reader sees
+    while it is open.
+    """
+    store = build_store()
+    document_id = make_document_id("file", "file://refunds.md")
+    stale = Chunk(
+        chunk_id="c0",
+        document_id=document_id,
+        document_version=0,
+        ordinal=0,
+        text="Refunds over 500 require manager approval.",
+        min_clearance=3,
+        allowed_groups=frozenset({"finance"}),
+        state=ChunkState.ACTIVE,
+        heading_path=("Refund Policy", "Approval limits"),
+    )
+    store.upsert([stale], EMBEDDER.embed_documents([stale.searchable_text]))
+    store.activate(document_id, 0)
+    return store
+
+
+def test_both_versions_really_are_retrievable():
+    """Guards the test below from passing because the setup was wrong."""
+    store = store_with_two_versions()
+    hits = store.search(
+        principal=ANALYST,
+        query="who approves a refund",
+        query_vector=EMBEDDER.embed_query("who approves a refund"),
+        limit=10,
+    )
+    assert {hit.chunk.chunk_id for hit in hits} == {"c0", "c1"}
+
+
+def test_a_superseded_version_is_not_cited():
+    """ADR 0003 says the duplicate goes "at rerank time". There is no
+    reranker on this path, so taken literally it would never go at all."""
+    answers = service(store_with_two_versions(), ExtractiveModel())
+    answer = answers.answer("who approves a refund", principal=ANALYST)
+    assert [c.chunk_id for c in answer.citations] == ["c1"]
