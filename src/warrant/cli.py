@@ -28,11 +28,19 @@ from .answer import AnswerService
 from .authz import Principal
 from .documents import Chunk
 from .embedding import HashingEmbedder
-from .evals import EvalRunner, EvalSuite, SuiteError, SuiteReport, store_retriever
+from .evals import (
+    EvalRunner,
+    EvalSuite,
+    SuiteError,
+    SuiteReport,
+    reranking_retriever,
+    store_retriever,
+)
 from .identity import IdentityError, StaticIdentityResolver, Subject
 from .index import InMemoryChunkStore
 from .ingest import IngestPipeline, Outcome
 from .llm import ExtractiveModel
+from .retrieval import ScoreBlendReranker
 from .sources import FileSystemSource, SourceError
 
 #: Not "docs": this project has its own docs/ folder, and the README
@@ -385,7 +393,12 @@ def _snippet(chunk: Chunk, width: int = 72) -> str:
 
 def cmd_ask(args: Namespace) -> int:
     store = InMemoryChunkStore.load(args.index)
-    answers = AnswerService(store, HashingEmbedder(), ExtractiveModel())
+    answers = AnswerService(
+        store,
+        HashingEmbedder(),
+        ExtractiveModel(),
+        reranker=ScoreBlendReranker() if args.rerank else None,
+    )
     answer = answers.answer(args.question, principal=resolve(args))
 
     print(answer.text)
@@ -412,7 +425,7 @@ def print_report(report: SuiteReport) -> None:
     callers = {result.caller for result in report.results}
     print(f"suite      {report.suite}")
     print(f"cases      {len(report.results)} over {len(callers)} caller(s)")
-    print(f"retrieval  single-shot hybrid search, k={report.k}")
+    print(f"retrieval  {report.strategy or 'unrecorded'}, k={report.k}")
 
     # The gate first, and visually separate. It is not one metric among
     # several — a run that fails it has no reportable quality at all.
@@ -483,11 +496,33 @@ def cmd_eval(args: Namespace) -> int:
             f"nothing indexed at {args.index}. Run `warrant ingest` first."
         )
 
+    embedder = HashingEmbedder()
+    if args.rerank:
+        try:
+            retrieve = reranking_retriever(
+                store,
+                embedder,
+                ScoreBlendReranker(),
+                candidates=args.candidates,
+                limit=args.k,
+            )
+        except ValueError as error:
+            # A plain mistake in two flags, not a defect. Reranking fewer
+            # candidates than are returned cannot reorder anything.
+            raise SystemExit(
+                f"--candidates {args.candidates} is below --k {args.k}: "
+                f"there would be nothing for the reranker to promote"
+            ) from error
+        strategy = (
+            f"hybrid search over {args.candidates} candidates, "
+            f"reranked by ScoreBlendReranker"
+        )
+    else:
+        retrieve = store_retriever(store, embedder, limit=args.k)
+        strategy = "single-shot hybrid search"
+
     runner = EvalRunner(
-        store,
-        store_retriever(store, HashingEmbedder(), limit=args.k),
-        principals_for(args),
-        k=args.k,
+        store, retrieve, principals_for(args), k=args.k, strategy=strategy
     )
     try:
         report = runner.run(suite)
@@ -599,6 +634,9 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("question")
     ask.add_argument("--as", dest="token", required=True, help="caller's token")
     ask.add_argument("--limit", type=int, default=5)
+    ask.add_argument(
+        "--rerank", action="store_true", help="rerank candidates before answering"
+    )
 
     evaluate = commands.add_parser("eval", help="run an eval suite")
     evaluate.add_argument("--suite", default=DEFAULT_SUITE, help="eval suite file")
@@ -617,6 +655,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="what makes the command exit non-zero (default: leakage)",
     )
     evaluate.add_argument("--json", action="store_true", help="machine-readable")
+    evaluate.add_argument(
+        "--rerank", action="store_true", help="rerank candidates before scoring"
+    )
+    evaluate.add_argument(
+        "--candidates",
+        type=int,
+        default=50,
+        help="how many candidates to rerank (default: 50)",
+    )
 
     search = commands.add_parser("search", help="search without answering")
     search.add_argument("query")

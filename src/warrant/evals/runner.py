@@ -57,6 +57,7 @@ from ..authz import Principal, authorize
 from ..documents import Chunk, ChunkState
 from ..embedding import EmbeddingProvider
 from ..index import ChunkStore, SearchHit
+from ..retrieval import Reranker
 from .cases import EvalCase, EvalSuite, GoldReference, SuiteError
 from .metrics import (
     Leak,
@@ -92,6 +93,39 @@ def store_retriever(
             query_vector=embedder.embed_query(question),
             limit=limit,
         )
+
+    return retrieve
+
+
+def reranking_retriever(
+    store: ChunkStore,
+    embedder: EmbeddingProvider,
+    reranker: Reranker,
+    *,
+    candidates: int = 50,
+    limit: int = 10,
+) -> Retrieve:
+    """Retrieve wide, then rerank down. The strategy ``store_retriever`` is
+    the baseline for.
+
+    ``candidates`` must exceed ``limit``, and by a decent margin. A reranker
+    handed exactly the passages that will be returned can only reorder what
+    fusion already chose, so the one thing it is for — promoting something
+    fusion ranked tenth — is unavailable to it. Measuring a reranker at
+    candidates == limit measures nothing and will report that reranking does
+    not help.
+    """
+    if candidates < limit:
+        raise ValueError("candidates must be at least limit")
+
+    def retrieve(question: str, principal: Principal) -> Sequence[SearchHit]:
+        hits = store.search(
+            principal=principal,
+            query=question,
+            query_vector=embedder.embed_query(question),
+            limit=candidates,
+        )
+        return reranker.apply(question, hits, limit=limit)
 
     return retrieve
 
@@ -229,11 +263,19 @@ class CaseResult:
 
 @dataclass(frozen=True)
 class SuiteReport:
-    """Every case's result, plus the aggregates — quality and the gate apart."""
+    """Every case's result, plus the aggregates — quality and the gate apart.
+
+    Attributes:
+        strategy: What produced these numbers, in words. Recorded because a
+            stored baseline without it is unusable: two reports can differ
+            entirely because one reranked and the other did not, and nothing
+            in the metrics says so.
+    """
 
     suite: str
     k: int
     results: tuple[CaseResult, ...]
+    strategy: str = ""
 
     # -- the gate ----------------------------------------------------------
 
@@ -314,6 +356,7 @@ class SuiteReport:
         return {
             "suite": self.suite,
             "k": self.k,
+            "strategy": self.strategy,
             "safe": self.is_safe,
             "counts": {
                 "cases": len(self.results),
@@ -350,9 +393,11 @@ class EvalRunner:
         principals: Mapping[str, Principal],
         *,
         k: int = 10,
+        strategy: str = "",
     ) -> None:
         if k < 1:
             raise ValueError("k must be at least 1")
+        self.strategy = strategy
         self.store = store
         self.retrieve = retrieve
         self.principals = dict(principals)
@@ -372,6 +417,7 @@ class EvalRunner:
         return SuiteReport(
             suite=suite.name,
             k=self.k,
+            strategy=self.strategy,
             results=tuple(
                 self._run_case(case, *resolved[case.case_id]) for case in suite.cases
             ),

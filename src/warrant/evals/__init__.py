@@ -33,6 +33,7 @@ from .runner import (
     EvalRunner,
     Retrieve,
     SuiteReport,
+    reranking_retriever,
     store_retriever,
 )
 
@@ -52,5 +53,6 @@ __all__ = [
     "precision_at_k",
     "recall_at_k",
     "reciprocal_rank",
+    "reranking_retriever",
     "store_retriever",
 ]

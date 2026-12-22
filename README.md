@@ -183,7 +183,8 @@ document, never an exposed one.
 ## Measuring it
 
 ```sh
-warrant eval
+warrant eval              # single-shot hybrid search
+warrant eval --rerank     # retrieve 50 candidates, rerank down to 10
 ```
 
 ```
@@ -240,6 +241,9 @@ always ranks first and the agent gets the refund policy back when asked about
 France. Finding the threshold that fixes it without costing recall on the
 cases above is what the harness is for.
 
+Every report records the strategy that produced it, because two runs can
+differ entirely by one having reranked and no metric saying so.
+
 CI runs this on every push, from a wheel installed alone in a clean
 environment and driven from outside the repo — which is how the three
 integration bugs this project has shipped were each found. The leakage gate
@@ -263,7 +267,7 @@ for CI or for comparing one run against the next.
 | **enrichment** | per-chunk context, with the prompt-caching economics handled |
 | **embedding** | interface + deterministic fake, Titan and Cohere on Bedrock |
 | **index** | in-memory reference store, OpenSearch adapter |
-| **retrieval** | hybrid BM25 + vector, fused by rank; bounded multi-hop loop |
+| **retrieval** | hybrid BM25 + vector, fused by rank; bounded multi-hop loop; reranking, with version de-duplication |
 | **answer** | citations, computed staleness warnings, groundedness check |
 | **ingest** | idempotent pipeline, safe permission updates, reconciliation |
 | **api** | FastAPI surface |
@@ -314,7 +318,8 @@ never need credentials.
 - [ ] Stored baselines, so a quality regression can fail a build
 - [ ] Postgres/pgvector store
 - [ ] Zero-downtime reindex: build alongside, evaluate, swap the alias
-- [ ] Reranking between retrieval and answering
+- [ ] A reranker worth the name — the local one blends the per-leg scores
+      fusion discards; a cross-encoder needs a model behind it
 
 ## Documentation
 

@@ -15,6 +15,7 @@ from warrant.documents import (
 from warrant.embedding import HashingEmbedder
 from warrant.index import InMemoryChunkStore
 from warrant.llm import ExtractiveModel, ScriptedModel
+from warrant.retrieval import ScoreBlendReranker
 
 EMBEDDER = HashingEmbedder(dimensions=512)
 
@@ -230,7 +231,7 @@ def test_document_text_cannot_close_its_own_passage_block():
     assert "&lt;/passage" in user
 
 
-# --- version de-duplication ------------------------------------------------
+# --- reranking and version de-duplication ----------------------------------
 
 
 def store_with_two_versions() -> InMemoryChunkStore:
@@ -276,3 +277,31 @@ def test_a_superseded_version_is_not_cited():
     answers = service(store_with_two_versions(), ExtractiveModel())
     answer = answers.answer("who approves a refund", principal=ANALYST)
     assert [c.chunk_id for c in answer.citations] == ["c1"]
+
+
+def test_a_superseded_version_is_not_cited_with_a_reranker_either():
+    answers = AnswerService(
+        store_with_two_versions(),
+        EMBEDDER,
+        ExtractiveModel(),
+        reranker=ScoreBlendReranker(),
+    )
+    answer = answers.answer("who approves a refund", principal=ANALYST)
+    assert [c.chunk_id for c in answer.citations] == ["c1"]
+
+
+def test_a_reranker_does_not_change_who_can_see_what():
+    """A reranker sits after the filter and must stay irrelevant to access."""
+    answers = AnswerService(
+        build_store(), EMBEDDER, ExtractiveModel(), reranker=ScoreBlendReranker()
+    )
+    answer = answers.answer("who approves a refund", principal=OUTSIDER)
+    assert answer.citations == ()
+
+
+def test_the_candidate_pool_is_never_smaller_than_what_is_returned():
+    """A pool below max_passages would silently cap the answer's sources."""
+    answers = AnswerService(
+        build_store(), EMBEDDER, ExtractiveModel(), max_passages=10, candidates=2
+    )
+    assert answers.candidates == 10

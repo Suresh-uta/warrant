@@ -21,7 +21,7 @@ from ..documents import Document
 from ..embedding import EmbeddingProvider
 from ..index import ChunkStore, SearchHit
 from ..llm import LanguageModel
-from ..retrieval import IterativeRetriever, dedupe_versions
+from ..retrieval import IterativeRetriever, Reranker, dedupe_versions
 from .grounding import groundedness
 from .models import Answer, Citation
 
@@ -108,11 +108,19 @@ class AnswerService:
         max_answer_tokens: int = 1024,
         groundedness_floor: float = 0.6,
         retriever: IterativeRetriever | None = None,
+        reranker: Reranker | None = None,
+        candidates: int = 50,
     ) -> None:
         #: Optional. With one, a question whose answer spans two documents
         #: gets a second search; without one, a single search as before.
         #: Either way every search carries the same Principal.
         self.retriever = retriever
+        #: Optional. With one, candidates are retrieved wide and reordered
+        #: down to max_passages; without one, search returns max_passages
+        #: directly. Either way superseded versions are removed — see
+        #: _retrieve.
+        self.reranker = reranker
+        self.candidates = max(candidates, max_passages)
         self.store = store
         self.embedder = embedder
         self.model = model
@@ -161,6 +169,12 @@ class AnswerService:
     # -- internals ---------------------------------------------------------
 
     def _retrieve(self, question: str, principal: Principal) -> list[_Passage]:
+        # Retrieve wider than needed only when something will reorder the
+        # extra candidates. Without a reranker the surplus would be
+        # truncated away in fusion order, which is what asking for
+        # max_passages already gives, at less cost.
+        pool = self.candidates if self.reranker else self.max_passages
+
         if self.retriever is not None:
             hits = list(self.retriever.retrieve(question, principal=principal).hits)
         else:
@@ -168,16 +182,20 @@ class AnswerService:
                 principal=principal,
                 query=question,
                 query_vector=self.embedder.embed_query(question),
-                limit=self.max_passages,
+                limit=pool,
             )
 
-        # ADR 0003 says the superseded version is removed "at rerank time".
-        # Read literally that couples the fix to an optional component, and
-        # there is no reranker on this path — so an updated document would
-        # be cited twice, for as long as both versions are active. The
-        # window is brief, but it is brief on every edit, and the ADR traded
-        # it away on the promise that something cleaned it up.
-        hits = dedupe_versions(hits)[: self.max_passages]
+        if self.reranker is not None:
+            hits = self.reranker.apply(question, hits, limit=self.max_passages)
+        else:
+            # De-duplication runs with or without a reranker. ADR 0003 says
+            # the duplicate is removed "at rerank time", and taking that
+            # literally would leave the default path — the one with no
+            # reranker configured — showing both versions of an updated
+            # document. The window is brief, but it is brief on every edit,
+            # and the ADR traded it away on the promise that something
+            # cleaned it up.
+            hits = dedupe_versions(hits)[: self.max_passages]
         # One lookup per distinct document rather than per hit; a long answer
         # usually cites several chunks of the same document.
         documents: dict[str, Document | None] = {}

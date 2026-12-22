@@ -24,9 +24,11 @@ from warrant.evals import (
     EvalSuite,
     GoldReference,
     SuiteError,
+    reranking_retriever,
     store_retriever,
 )
 from warrant.index import InMemoryChunkStore, SearchHit
+from warrant.retrieval import ScoreBlendReranker
 
 EMBEDDER = HashingEmbedder(dimensions=256)
 
@@ -492,3 +494,62 @@ def test_a_case_result_is_frozen():
     with pytest.raises(FrozenInstanceError):
         report.results[0].case_id = "other"  # type: ignore[misc]
     assert isinstance(report.results[0], CaseResult)
+
+
+# --- reranking as a strategy under test -----------------------------------
+
+
+def test_a_reranking_retriever_returns_what_the_reranker_ordered():
+    store = corpus()
+    retrieve = reranking_retriever(
+        store, EMBEDDER, ScoreBlendReranker(), candidates=50, limit=10
+    )
+    report = EvalRunner(store, retrieve, PRINCIPALS, k=10).run(suite(case()))
+    assert report.is_safe
+    assert report.results[0].metrics["recall@10"] == 1.0
+
+
+def test_a_candidate_pool_below_the_limit_is_rejected():
+    """A reranker handed exactly what will be returned can only reorder what
+    fusion already chose, so the one thing it is for is unavailable."""
+    with pytest.raises(ValueError, match="at least limit"):
+        reranking_retriever(
+            corpus(), EMBEDDER, ScoreBlendReranker(), candidates=5, limit=10
+        )
+
+
+def test_reranking_cannot_reach_another_callers_documents():
+    """The reranker runs after the filter; widening the pool must not widen
+    access. The pool here is far larger than the corpus."""
+    store = corpus()
+    retrieve = reranking_retriever(
+        store, EMBEDDER, ScoreBlendReranker(), candidates=500, limit=10
+    )
+    report = EvalRunner(store, retrieve, PRINCIPALS, k=10).run(
+        suite(
+            case(case_id="agent-1", caller="agent"),
+            case(case_id="exec-1", caller="exec", gold=(GoldReference(COMPENSATION),)),
+        )
+    )
+    assert report.is_safe
+    retrieved = {result.caller: set(result.retrieved) for result in report.results}
+    assert "c1" not in retrieved["agent"]
+
+
+def test_the_report_records_what_produced_its_numbers():
+    """A stored baseline without the strategy is unusable: two reports can
+    differ entirely because one reranked, and no metric says so."""
+    store = corpus()
+    report = EvalRunner(
+        store,
+        store_retriever(store, EMBEDDER),
+        PRINCIPALS,
+        strategy="single-shot hybrid search",
+    ).run(suite(case()))
+    assert report.strategy == "single-shot hybrid search"
+    assert report.to_raw()["strategy"] == "single-shot hybrid search"
+
+
+def test_an_unrecorded_strategy_is_empty_rather_than_invented():
+    report = EvalRunner(corpus(), scripted({}), PRINCIPALS).run(suite(case()))
+    assert report.strategy == ""

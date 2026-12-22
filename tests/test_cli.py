@@ -451,3 +451,47 @@ def test_the_cutoff_reaches_the_metric_names(project, capsys):
     report = json.loads(capsys.readouterr().out)
     assert report["k"] == 3
     assert "recall@3" in report["metrics"]
+
+
+# --- reranking through the CLI ---------------------------------------------
+
+
+def test_eval_records_the_reranked_strategy(project, capsys):
+    ready(project, capsys)
+    assert run("eval", "--rerank") == 0
+    assert "reranked by ScoreBlendReranker" in capsys.readouterr().out
+
+
+def test_eval_records_the_baseline_strategy(project, capsys):
+    ready(project, capsys)
+    run("eval")
+    assert "single-shot hybrid search" in capsys.readouterr().out
+
+
+def test_the_strategy_reaches_the_json_report(project, capsys):
+    """A baseline file without it cannot be compared against anything."""
+    ready(project, capsys)
+    run("eval", "--rerank", "--json")
+    report = json.loads(capsys.readouterr().out)
+    assert "ScoreBlendReranker" in report["strategy"]
+
+
+def test_fewer_candidates_than_k_is_explained_not_traced(project):
+    ready(project)
+    with pytest.raises(SystemExit, match="nothing for the reranker to promote"):
+        run("eval", "--rerank", "--candidates", "5", "--k", "10")
+
+
+def test_reranking_does_not_change_who_sees_what(project, capsys):
+    ready(project, capsys)
+    run("ask", "who approves something over 500", "--as", "tok-agent", "--rerank")
+    out = capsys.readouterr().out
+    assert "Refund Policy" in out
+    assert "Compensation" not in out
+
+
+def test_ask_accepts_rerank(project, capsys):
+    ready(project, capsys)
+    args = ("ask", "who approves something over 500", "--as", "tok-exec")
+    assert run(*args, "--rerank") == 0
+    assert "Compensation Review" in capsys.readouterr().out
