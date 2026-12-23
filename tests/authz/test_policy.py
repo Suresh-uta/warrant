@@ -10,6 +10,8 @@ refactors, and silent protection loss is the failure mode this suite exists to
 prevent.
 """
 
+from datetime import UTC, datetime
+
 import pytest
 
 from warrant.authz import (
@@ -30,6 +32,7 @@ from warrant.authz.policy import (
     DENY_PRINCIPAL_HAS_NO_CLEARANCE,
     DENY_PRINCIPAL_HAS_NO_GROUPS,
 )
+from warrant.identity import StaticIdentityResolver, Subject
 
 
 def principal(groups=("engineering",), clearance=5, **kw):
@@ -219,3 +222,69 @@ def test_a_caller_with_no_clearance_is_denied_gated_content_but_not_open():
     assert not admits(unclearanced, acl(clearance=0))
     assert not admits(unclearanced, acl(clearance=3))
     assert admits(unclearanced, acl(clearance=None))
+
+
+# --- Probe: a caller whose groups changed ----------------------------------
+#
+# The one failure that appears only in production and only for one person.
+# Warrant resolves a Principal per request and caches none, so there is no
+# TTL here to get wrong — but a deployment that caches them has inherited
+# the problem, and these probes make the shape of it explicit rather than
+# leaving it as a warning in a document.
+
+
+def test_a_resolver_reports_the_membership_it_is_configured_with_now():
+    """The baseline: resolving again sees the change."""
+    before = StaticIdentityResolver(
+        {"tok": Subject("user@example.test", frozenset({"finance"}), clearance=5)}
+    ).resolve("tok")
+    after = StaticIdentityResolver(
+        {"tok": Subject("user@example.test", frozenset({"legal"}), clearance=5)}
+    ).resolve("tok")
+
+    assert authorize(before, acl(["finance"])).allowed
+    assert not authorize(after, acl(["finance"])).allowed
+    assert authorize(after, acl(["finance"])).reason == DENY_NO_GROUP_OVERLAP
+
+
+def test_a_held_principal_keeps_the_groups_it_was_built_with():
+    """Demonstrates the failure, and does not pretend to prevent it.
+
+    A Principal is a snapshot. Someone who has left ``finance`` still reads
+    finance documents for as long as a caller holds the object built before
+    they left, and the policy is right to honour it — the policy's input is
+    the Principal, and re-deciding membership inside authorize would put
+    directory lookups on the hot path and give three store adapters a second
+    opinion about who someone is.
+
+    Which is why the fix belongs to whoever cached it.
+    """
+    stale = Principal.build(
+        "user@example.test",
+        groups={"finance"},
+        clearance=5,
+        resolved_at=datetime(2020, 1, 1, tzinfo=UTC),
+    )
+    decision = authorize(stale, acl(["finance"]))
+    assert decision.allowed
+    assert decision.reason == ALLOW_CLEARANCE_AND_GROUP
+
+
+def test_the_age_of_a_principal_is_what_bounds_that():
+    """The tool a caching deployment is expected to use. Nothing in Warrant
+    enforces a maximum — there is no cache here to enforce it over."""
+    stale = Principal.build(
+        "user@example.test",
+        groups={"finance"},
+        clearance=5,
+        resolved_at=datetime(2020, 1, 1, tzinfo=UTC),
+    )
+    assert stale.age_seconds(datetime(2020, 1, 2, tzinfo=UTC)) == 86400.0
+    assert stale.age_seconds() > 86400.0
+
+
+def test_a_freshly_resolved_principal_is_new_enough_to_trust():
+    fresh = StaticIdentityResolver(
+        {"tok": Subject("user@example.test", frozenset({"finance"}), clearance=5)}
+    ).resolve("tok")
+    assert fresh.age_seconds() < 5

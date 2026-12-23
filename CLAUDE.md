@@ -80,7 +80,11 @@ Corollaries that are easy to break by accident:
   administrator") fail at the schema boundary rather than at a validation check
   someone has to remember to write.
 - **No tool exposed to the model has a `clearance`, `group`, or `principal`
-  parameter.** The search context is closure-captured per request.
+  parameter** — today because there is no tool surface at all. The multi-hop
+  loop asks the model for one search query string and accepts nothing else, so
+  there is no parameter to target. If tools are ever added, the context must be
+  closure-captured per request; the invariant is currently kept by absence,
+  which is not the same as solved. See `docs/architecture.md`.
 
 ## Retrieval invariant
 

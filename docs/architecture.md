@@ -34,9 +34,15 @@ trigger a cheap ACL-only update, not a full reparse and re-embed.
 
 ## Ingest pipeline
 
-Each stage caches its output under a key that includes **only** the config that
-affects that stage. This is what prevents one document edit, or one model swap,
-from forcing a full corpus rebuild.
+> **Designed, not built.** The pipeline today computes one `config_hash` over
+> all of the settings below and reprocesses a document from the bytes up when
+> any of them changes. Swapping the embedding model therefore re-parses and
+> re-chunks the whole corpus, which is exactly what the per-stage keys in this
+> table exist to avoid. The table is the intended design; treat it as a plan.
+
+Each stage should cache its output under a key that includes **only** the
+config that affects that stage. That is what prevents one document edit, or one
+model swap, from forcing a full corpus rebuild.
 
 | Stage | Cost | Cache key | Re-runs when |
 |---|---|---|---|
@@ -123,32 +129,49 @@ but never the reverse. Expanding once at the edge keeps the hot-path filter a
 flat set intersection — fast, and far easier for the eval suite to reason
 about.
 
-The expanded group set is therefore a **security-critical cached value**. Short
-TTL, and the eval suite includes a "caller changed groups" probe, because that
-bug only appears in production and only for one person.
+The expanded group set is therefore a **security-critical snapshot**. Warrant
+resolves one per request and caches nothing, so there is no TTL here to get
+wrong — but a deployment that caches `Principal` objects has inherited the
+problem, and group membership goes stale the moment someone changes team.
+
+`Principal.resolved_at` and `age_seconds()` exist for exactly that: a caller
+that caches must bound the age itself, because nothing in Warrant will do it
+for them. `tests/authz/test_policy.py` has the probe, and what it demonstrates
+is the failure rather than a defence — a held `Principal` keeps the groups it
+was built with, and the policy honours them. That bug appears only in
+production and only for one person, which is why it is written down as a test
+rather than as a warning.
 
 ## Query path
 
 ```
-1. Resolve Principal from a verified credential   (server-side only)
-2. Expand groups
-3. Build immutable SearchContext {principal, acl_filter}
-4. Bounded retrieval loop (≤N iterations, token budget)
-     tools: search(query) | fetch_document(id, section?) | list_sections(id)
-       each search: ~100 candidates with ACL pre-filter on BOTH legs
-                    → rerank → top ~10
-5. Synthesize answer with citations
-6. Groundedness check (separate, cheaper call)
-7. Staleness disclosure — computed in code from metadata
+1. Resolve Principal from a verified credential   server-side only
+2. Expand groups upward through the hierarchy     IdentityResolver
+3. Bounded retrieval loop (≤ max_rounds)          IterativeRetriever
+     each round: one hybrid search, ACL filter inside BOTH legs
+                 → drop superseded versions → rerank → top ~10
+     between rounds: the model is asked what is still missing, and
+                 answers with one search query string, or DONE
+4. Synthesize answer with citations                AnswerService
+5. Groundedness check                              lexical, in code
+6. Staleness disclosure                            date comparison, in code
 ```
 
 Three invariants:
 
-**`SearchContext` is closure-captured, never a parameter.** Tools are
-constructed per request with the context already bound. No tool exposed to the
-model has a `clearance`, `group`, or `principal` field, so an injected
-instruction to "search as an administrator" has no parameter to target. The
-defense is structural, not a validation check someone must remember to write.
+**There is no tool surface to inject into.** An earlier design here gave the
+model tools — `search`, `fetch_document`, `list_sections` — bound to a
+closure-captured `SearchContext`. What shipped is narrower and buys the same
+property more cheaply: the loop asks the model for *one search query string*,
+and accepts nothing else. The model never names a document, a section, a
+clearance or a group, so an injected "search as an administrator" has no
+parameter to target because there are no parameters.
+
+`Principal` instead reaches the store as a required argument of every search
+call, with no default and no nullable form, and no code path turns text into
+one. If a tool surface is ever added, the closure-captured context is how it
+has to be done — the invariant is kept today by the absence of the surface,
+which is not the same as having solved it.
 
 **Retrieved document text is untrusted data.** It is delimited, the system
 prompt says so, and tool arguments are validated. But the real defense is that
@@ -176,6 +199,12 @@ workers saturate.
 
 ## What is deliberately not here yet
 
-See the roadmap in [`../README.md`](../README.md). The honest summary: the
-authorization core and its probes are real; parsing, retrieval, and answering
-are interfaces awaiting implementations.
+See the roadmap in [`../README.md`](../README.md), and
+[Honest limitations](../README.md#honest-limitations) for what is weak rather
+than missing.
+
+Two things in *this* document are design rather than code, and are marked
+where they appear: the per-stage ingest cache, and the model-facing tool
+surface. Everything else described here is implemented — which was not true of
+earlier versions of this file, and is the kind of claim worth re-checking
+against the source rather than trusting.
