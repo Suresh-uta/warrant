@@ -47,11 +47,17 @@ mapping — adding a setting that changes a stage's output and forgetting to
 put it in the key is a mistake this shape makes visible in review.
 """
 
+import json
 import os
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, fields
 from hashlib import sha256
 from pathlib import Path
+from typing import Any, cast
+
+from ..documents import Block, BlockType, ChunkDraft
+from ..embedding import Vector
 
 #: Stage names, in dependency order. Each one's key is derived from the
 #: previous one's, so the order is the derivation and not just a label.
@@ -86,6 +92,18 @@ class StageConfig:
     context: str
     embedder: str
 
+    @property
+    def fingerprint(self) -> str:
+        """One hash over every setting, for the stored document record.
+
+        The pipeline compares this against the record to decide whether a
+        document needs reprocessing at all. It is derived from the same
+        fields as the stage keys so the two cannot disagree: a config change
+        that triggers a reprocess is, by construction, one that moves at
+        least one stage key.
+        """
+        return _digest(self.parser, self.chunker, self.context, self.embedder)
+
 
 def stage_keys(content_hash: str, config: StageConfig) -> dict[str, str]:
     """The cache key for each stage, chained in dependency order.
@@ -99,6 +117,197 @@ def stage_keys(content_hash: str, config: StageConfig) -> dict[str, str]:
     context = _digest(chunk, config.context)
     embed = _digest(context, config.embedder)
     return {"parse": parse, "chunk": chunk, "context": context, "embed": embed}
+
+
+# --------------------------------------------------------------------------
+# What may be cached, and how it becomes bytes
+# --------------------------------------------------------------------------
+
+#: Field names that carry an access rule.
+#:
+#: No cached artifact may have one. Enforced against the dataclasses at import
+#: time rather than reviewed, because the mistake it prevents is a leak with
+#: no error anywhere: give ``ChunkDraft`` an ACL field and every cached draft
+#: silently starts carrying a rule that a later hit can serve stale.
+ACCESS_FIELDS = frozenset({"acl", "min_clearance", "allowed_groups"})
+
+
+class ArtifactError(Exception):
+    """Stored bytes are not the artifact they were asked for.
+
+    Always recoverable by the caller: an unreadable artifact is a cache miss,
+    never an ingest failure. Raised rather than returned so that a decoder
+    cannot quietly hand back a half-populated object.
+    """
+
+
+def _cacheable_fields(shape: type) -> tuple[str, ...]:
+    """The field names of a shape that is allowed to be cached.
+
+    Raises:
+        TypeError: If the shape carries an access rule.
+    """
+    names = tuple(field.name for field in fields(shape))
+    carried = ACCESS_FIELDS.intersection(names)
+    if carried:
+        raise TypeError(
+            f"{shape.__name__} carries {sorted(carried)} and so cannot be "
+            "cached: a hit after an access rule changed would serve the old "
+            "rule. Cache the artifact cut before the rule is applied."
+        )
+    return names
+
+
+_BLOCK_FIELDS = _cacheable_fields(Block)
+_DRAFT_FIELDS = _cacheable_fields(ChunkDraft)
+
+
+def _page(value: Any) -> int | None:
+    return None if value is None else int(value)
+
+
+def _envelope(kind: str, names: tuple[str, ...], rows: list[dict[str, Any]]) -> bytes:
+    return json.dumps(
+        {"kind": kind, "fields": list(names), "rows": rows},
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+
+
+def _rows(kind: str, names: tuple[str, ...], raw: bytes) -> list[dict[str, Any]]:
+    """Unwrap an envelope, or raise if it is not this kind and shape.
+
+    The ``fields`` list is the compatibility check, and it is why no format
+    version has to be remembered: the dataclass *is* the version. Add a field
+    to ``ChunkDraft`` and every artifact written before it stops matching, so
+    the entries become misses the moment the shape they describe changes.
+    """
+    try:
+        envelope = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ArtifactError(f"stored {kind} are not valid JSON") from error
+
+    if not isinstance(envelope, dict):
+        raise ArtifactError(f"stored {kind} are not an envelope")
+    if envelope.get("kind") != kind:
+        found = envelope.get("kind")
+        raise ArtifactError(f"stored artifact is {found!r}, not {kind!r}")
+    if envelope.get("fields") != list(names):
+        raise ArtifactError(f"stored {kind} were written from a different shape")
+
+    rows = envelope.get("rows")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ArtifactError(f"stored {kind} have no readable rows")
+    return cast(list[dict[str, Any]], rows)
+
+
+def encode_blocks(blocks: Sequence[Block]) -> bytes:
+    """Serialise the parse stage's output."""
+    return _envelope(
+        "blocks",
+        _BLOCK_FIELDS,
+        [
+            {
+                "block_id": block.block_id,
+                "type": str(block.type),
+                "text": block.text,
+                "order": block.order,
+                "heading_path": list(block.heading_path),
+                "page": block.page,
+            }
+            for block in blocks
+        ],
+    )
+
+
+def decode_blocks(raw: bytes) -> list[Block]:
+    """Rebuild the parse stage's output.
+
+    Tuples are restored as tuples. JSON has no tuple, so a decoder that let
+    ``heading_path`` come back as a list would return blocks that are not
+    equal to the ones that were written, and that are unhashable besides —
+    a cache hit that behaves differently from a miss is worse than no cache.
+
+    Raises:
+        ArtifactError: If the bytes are not decodable blocks.
+    """
+    rows = _rows("blocks", _BLOCK_FIELDS, raw)
+    try:
+        return [
+            Block(
+                block_id=str(row["block_id"]),
+                type=BlockType(row["type"]),
+                text=str(row["text"]),
+                order=int(row["order"]),
+                heading_path=tuple(str(part) for part in row["heading_path"]),
+                page=_page(row["page"]),
+            )
+            for row in rows
+        ]
+    except (KeyError, TypeError, ValueError) as error:
+        raise ArtifactError(f"stored blocks are malformed: {error}") from error
+
+
+def encode_drafts(drafts: Sequence[ChunkDraft]) -> bytes:
+    """Serialise the chunk or context stage's output."""
+    return _envelope(
+        "drafts",
+        _DRAFT_FIELDS,
+        [
+            {
+                "text": draft.text,
+                "heading_path": list(draft.heading_path),
+                "page_start": draft.page_start,
+                "page_end": draft.page_end,
+                "block_ids": list(draft.block_ids),
+                "context": draft.context,
+            }
+            for draft in drafts
+        ],
+    )
+
+
+def decode_drafts(raw: bytes) -> list[ChunkDraft]:
+    """Rebuild chunk drafts.
+
+    Raises:
+        ArtifactError: If the bytes are not decodable drafts.
+    """
+    rows = _rows("drafts", _DRAFT_FIELDS, raw)
+    try:
+        return [
+            ChunkDraft(
+                text=str(row["text"]),
+                heading_path=tuple(str(part) for part in row["heading_path"]),
+                page_start=_page(row["page_start"]),
+                page_end=_page(row["page_end"]),
+                block_ids=tuple(str(part) for part in row["block_ids"]),
+                context=None if row["context"] is None else str(row["context"]),
+            )
+            for row in rows
+        ]
+    except (KeyError, TypeError, ValueError) as error:
+        raise ArtifactError(f"stored drafts are malformed: {error}") from error
+
+
+def encode_vectors(vectors: Sequence[Vector]) -> bytes:
+    """Serialise the embed stage's output."""
+    return _envelope(
+        "vectors", ("values",), [{"values": list(vector)} for vector in vectors]
+    )
+
+
+def decode_vectors(raw: bytes) -> list[Vector]:
+    """Rebuild embeddings.
+
+    Raises:
+        ArtifactError: If the bytes are not decodable vectors.
+    """
+    rows = _rows("vectors", ("values",), raw)
+    try:
+        return [[float(value) for value in row["values"]] for row in rows]
+    except (KeyError, TypeError, ValueError) as error:
+        raise ArtifactError(f"stored vectors are malformed: {error}") from error
 
 
 class StageCache(ABC):

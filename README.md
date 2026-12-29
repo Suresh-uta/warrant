@@ -269,7 +269,7 @@ for CI or for comparing one run against the next.
 | **index** | in-memory reference store, OpenSearch adapter |
 | **retrieval** | hybrid BM25 + vector, fused by rank; bounded multi-hop loop; reranking, with version de-duplication |
 | **answer** | citations, computed staleness warnings, groundedness check |
-| **ingest** | idempotent pipeline, safe permission updates, reconciliation |
+| **ingest** | idempotent pipeline, safe permission updates, reconciliation, per-stage artifact cache |
 | **api** | FastAPI surface |
 | **evals** | per-caller dataset, ranking metrics, leakage gate, runner |
 | **cli** | `init / ingest / ask / search / status / reconcile / serve / eval` |

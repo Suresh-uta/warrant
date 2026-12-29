@@ -34,15 +34,13 @@ trigger a cheap ACL-only update, not a full reparse and re-embed.
 
 ## Ingest pipeline
 
-> **Designed, not built.** The pipeline today computes one `config_hash` over
-> all of the settings below and reprocesses a document from the bytes up when
-> any of them changes. Swapping the embedding model therefore re-parses and
-> re-chunks the whole corpus, which is exactly what the per-stage keys in this
-> table exist to avoid. The table is the intended design; treat it as a plan.
+Each stage caches its output under a key that includes **only** the config that
+affects that stage. That is what prevents one document edit, or one model swap,
+from forcing a full corpus rebuild.
 
-Each stage should cache its output under a key that includes **only** the
-config that affects that stage. That is what prevents one document edit, or one
-model swap, from forcing a full corpus rebuild.
+Built, and off unless a deployment passes a `StageCache` to `IngestPipeline`.
+Without one every stage runs on every reprocess — correct, and the baseline the
+saving is measured against.
 
 | Stage | Cost | Cache key | Re-runs when |
 |---|---|---|---|
@@ -55,6 +53,16 @@ A consequence worth stating plainly: **the embedding model is the most
 expensive decision to reverse.** Changing it invalidates every vector with no
 reuse possible. It belongs in `config_hash` so that a change is at least
 *detected* rather than silently producing a mixed-model index.
+
+The constraint the cache is built around: **no cached artifact carries an
+access rule.** A cache holding chunks would hold the access fields stamped onto
+them, and a hit after an ACL change would serve the old rule — a leak produced
+by the machinery meant to save time, with nothing erroring anywhere. So the
+cached artifacts are cut *before* the rule is applied (blocks, chunk drafts,
+vectors), and `chunks_for` stamps the ACL from the document record on every
+run, hit or miss. The shapes that may be cached are checked against that at
+import, so adding an access field to one of them fails immediately rather than
+quietly starting to cache a rule.
 
 ## The write path: security and consistency are separate problems
 

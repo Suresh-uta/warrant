@@ -16,6 +16,15 @@ without editing it. Three hashes decide what work is actually needed:
 If all three match, the event is a no-op. That is what makes ingestion
 idempotent, and it is why an at-least-once queue is safe to point at this.
 
+When something *has* changed, those three hashes only answer whether to
+reprocess, not how much of it to redo. ``config_hash`` covers the parser, the
+chunker and both models together, so changing the embedding model alone makes
+it differ and every document reparses. The optional ``StageCache`` is what
+makes the difference: each stage reads and writes its own artifact under a key
+covering only the config that stage depends on, so a model swap reuses the
+parse. See ``cache.py`` — including why nothing cached may carry an access
+rule.
+
 Order is a security property
 ----------------------------
 When an access rule changes, it is applied **first**, in place, before any
@@ -27,25 +36,42 @@ rather than access, and is allowed to be briefly imperfect because a
 duplicate result is a cosmetic problem.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import PurePosixPath
+from typing import TypeVar
 
 from ..chunking import StructuralChunker
 from ..documents import (
+    Block,
     Chunk,
+    ChunkDraft,
     Document,
     chunks_for,
     content_hash_of,
     make_document_id,
 )
-from ..embedding import EmbeddingProvider
+from ..embedding import EmbeddingProvider, Vector
 from ..enrichment import ContextualEnricher
 from ..index import ChunkStore
 from ..parsing import ParseError, parser_for
 from ..sources import SourceConnector, SourceError
+from .cache import (
+    ArtifactError,
+    StageCache,
+    StageConfig,
+    decode_blocks,
+    decode_drafts,
+    decode_vectors,
+    encode_blocks,
+    encode_drafts,
+    encode_vectors,
+    stage_keys,
+)
+
+_Artifact = TypeVar("_Artifact")
 
 
 class Outcome(StrEnum):
@@ -93,6 +119,12 @@ class IngestPipeline:
             context — findable by their own words only. Left optional because
             it is the one stage needing a model, and the system should be
             runnable, testable, and demonstrable without credentials.
+        cache: Optional. Without it every stage runs on every reprocess,
+            which is correct but wasteful. With it, a stage whose inputs and
+            config are unchanged is skipped. Optional rather than on by
+            default because a cache that is shared, stale, or wrongly scoped
+            is a worse failure than the cost it saves — a deployment opts in
+            once it has decided where the artifacts live.
     """
 
     def __init__(
@@ -103,12 +135,14 @@ class IngestPipeline:
         *,
         chunker: StructuralChunker | None = None,
         enricher: ContextualEnricher | None = None,
+        cache: StageCache | None = None,
     ) -> None:
         self.source = source
         self.store = store
         self.embedder = embedder
         self.chunker = chunker or StructuralChunker()
         self.enricher = enricher
+        self.cache = cache
 
     # -- one document ------------------------------------------------------
 
@@ -123,7 +157,8 @@ class IngestPipeline:
 
         existing = self._existing(document_id)
         content_hash = content_hash_of(fetched.data)
-        config_hash = self._config_hash(uri)
+        config = self._stage_config(uri)
+        config_hash = config.fingerprint
         acl_hash = sha256(fetched.acl.acl_hash_input().encode()).hexdigest()
 
         acl_changed = existing is not None and existing.acl_hash != acl_hash
@@ -193,8 +228,10 @@ class IngestPipeline:
             last_verified=fetched.last_verified,
         )
 
+        keys = stage_keys(content_hash, config)
+
         try:
-            chunks = self._build_chunks(document, fetched.data, uri)
+            chunks = self._build_chunks(document, fetched.data, uri, keys)
         except ParseError as error:
             return IngestResult(document_id, uri, Outcome.FAILED, detail=str(error))
 
@@ -203,7 +240,7 @@ class IngestPipeline:
                 document_id, uri, Outcome.FAILED, detail="produced no chunks"
             )
 
-        vectors = self.embedder.embed_documents([c.searchable_text for c in chunks])
+        vectors = self._vectors(chunks, keys["embed"])
 
         # 4. pending → active → drop the old version.
         self.store.upsert(chunks, vectors)
@@ -261,30 +298,142 @@ class IngestPipeline:
                 return document
         return None
 
-    def _build_chunks(self, document: Document, data: bytes, uri: str) -> list[Chunk]:
-        parser = parser_for(extension=PurePosixPath(uri).suffix)
-        blocks = parser.parse(data, source_uri=uri)
-        drafts = self.chunker.chunk(blocks)
+    def _stage_config(self, uri: str) -> StageConfig:
+        """Name every setting that affects what a stage produces.
 
-        if self.enricher and drafts:
-            drafts = self.enricher.enrich(
-                data.decode("utf-8", errors="replace"), drafts
-            )
-
-        return chunks_for(document, drafts)
-
-    def _config_hash(self, uri: str) -> str:
-        """Fingerprint every setting that affects the chunks produced.
-
-        Changing any of these means the stored chunks no longer match what
-        this pipeline would produce today, which is what triggers a
-        reprocess even though the document itself is untouched.
+        The single source of truth for both questions the pipeline asks about
+        configuration: whether a document needs reprocessing at all
+        (``fingerprint``) and which stages of it can be reused
+        (``stage_keys``). Deriving both from one object is deliberate — were
+        they written separately, a setting added to one and not the other
+        would either reprocess for no reason or, far worse, keep serving an
+        artifact that no longer matches the configuration that produced it.
         """
         parser = parser_for(extension=PurePosixPath(uri).suffix)
-        parts: Sequence[str] = (
-            f"parser={type(parser).__name__}",
-            f"chunker={self.chunker.target_tokens}/{self.chunker.max_tokens}",
-            f"embedder={self.embedder.fingerprint}",
-            f"enricher={self.enricher.model.model_id if self.enricher else 'none'}",
+        return StageConfig(
+            parser=type(parser).__name__,
+            chunker=f"{self.chunker.target_tokens}/{self.chunker.max_tokens}",
+            context=self.enricher.model.model_id if self.enricher else "none",
+            embedder=self.embedder.fingerprint,
         )
-        return sha256(";".join(parts).encode()).hexdigest()
+
+    def _build_chunks(
+        self, document: Document, data: bytes, uri: str, keys: dict[str, str]
+    ) -> list[Chunk]:
+        """Run the content stages and stamp the document's identity on.
+
+        ``chunks_for`` is outside every cache deliberately: it is the step
+        that applies the access rule, and it runs on every ingest whether the
+        stages before it were computed or reused.
+        """
+        return chunks_for(document, self._drafts(data, uri, keys))
+
+    # -- the stages, each reusing what it can ------------------------------
+    #
+    # Read these bottom-up: they walk the chain *backwards*. The most
+    # finished artifact that is still valid is the one worth having, because
+    # reaching it skips every stage before it. That is where swapping the
+    # embedding model stops re-parsing the corpus — only ``embed`` changed, so
+    # the walk finds its drafts on the first look and no parser ever runs.
+
+    def _drafts(self, data: bytes, uri: str, keys: dict[str, str]) -> list[ChunkDraft]:
+        """Chunk drafts, enriched if there is an enricher."""
+        if self.enricher is None:
+            # With no enricher the context stage is the identity function, so
+            # the chunk artifact is already the finished draft. Its key is
+            # untouched by enrichment being off, which means switching an
+            # enricher on later still reuses the chunking it reads from.
+            return self._chunk_drafts(data, uri, keys)
+
+        cached = self._load(keys["context"], decode_drafts)
+        if cached is not None:
+            return cached
+
+        drafts = self._chunk_drafts(data, uri, keys)
+        if not drafts:
+            return drafts
+
+        enriched = self.enricher.enrich(data.decode("utf-8", errors="replace"), drafts)
+        self._store(keys["context"], encode_drafts(enriched))
+        return enriched
+
+    def _chunk_drafts(
+        self, data: bytes, uri: str, keys: dict[str, str]
+    ) -> list[ChunkDraft]:
+        cached = self._load(keys["chunk"], decode_drafts)
+        if cached is not None:
+            return cached
+
+        drafts = self.chunker.chunk(self._blocks(data, uri, keys))
+        self._store(keys["chunk"], encode_drafts(drafts))
+        return drafts
+
+    def _blocks(self, data: bytes, uri: str, keys: dict[str, str]) -> list[Block]:
+        cached = self._load(keys["parse"], decode_blocks)
+        if cached is not None:
+            return cached
+
+        parser = parser_for(extension=PurePosixPath(uri).suffix)
+        blocks = parser.parse(data, source_uri=uri)
+        self._store(keys["parse"], encode_blocks(blocks))
+        return blocks
+
+    def _vectors(self, chunks: list[Chunk], key: str) -> list[Vector]:
+        """Embeddings for the chunks, reused when the text is unchanged.
+
+        The key covers the text that gets embedded and nothing else, so the
+        same content arriving at a second URI — or a document deleted and
+        re-ingested — costs no embedding calls at all.
+        """
+        # The count is checked as well as the key. It cannot disagree for a
+        # key derived as this one is, and it is checked anyway because the
+        # consequence of being wrong is unlike the others here: vectors
+        # paired with the wrong text retrieve plausible nonsense, and nothing
+        # reports an error. A recompute is the cheap side of that trade.
+        cached = self._load(key, decode_vectors)
+        if cached is not None and len(cached) == len(chunks):
+            return cached
+
+        vectors = self.embedder.embed_documents([c.searchable_text for c in chunks])
+        self._store(key, encode_vectors(vectors))
+        return vectors
+
+    # -- cache access ------------------------------------------------------
+
+    def _load(
+        self, key: str, decode: Callable[[bytes], list[_Artifact]]
+    ) -> list[_Artifact] | None:
+        """A cached artifact, or None to mean "compute it".
+
+        Every failure answers None. A missing cache, a miss, unreadable
+        bytes, an artifact written from an older shape, an unreachable
+        backend — none of them are ingest failures, and treating any of them
+        as one would make an optional cost saving into a hard dependency.
+
+        ``StageCache`` already asks implementations not to raise, and the
+        built-in ones do not. ``OSError`` is caught here as well because the
+        caches worth having are files and networks, and the contract being
+        documented is no use to a corpus that stopped ingesting at 3am. A
+        backend raising something else still propagates: this is a guard
+        against the usual failure, not a promise about arbitrary ones.
+
+        An empty list is a hit, not a miss: a document that parses to nothing
+        does so repeatedly, and re-running the parser to rediscover that
+        would mean the documents with least to cache are cached least.
+        """
+        if self.cache is None:
+            return None
+        try:
+            raw = self.cache.get(key)
+            return None if raw is None else decode(raw)
+        except (ArtifactError, OSError):
+            return None
+
+    def _store(self, key: str, value: bytes) -> None:
+        if self.cache is None:
+            return
+        try:
+            self.cache.put(key, value)
+        except OSError:
+            # Failing to cache is not failing to ingest.
+            return

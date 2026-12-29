@@ -9,7 +9,9 @@ rule.
 """
 
 from .cache import (
+    ACCESS_FIELDS,
     STAGES,
+    ArtifactError,
     FileSystemStageCache,
     MemoryStageCache,
     StageCache,
@@ -19,7 +21,9 @@ from .cache import (
 from .pipeline import IngestPipeline, IngestResult, Outcome, ReconcileReport
 
 __all__ = [
+    "ACCESS_FIELDS",
     "STAGES",
+    "ArtifactError",
     "FileSystemStageCache",
     "IngestPipeline",
     "IngestResult",
