@@ -35,6 +35,7 @@ from ..authz import Principal
 from ..embedding import EmbeddingProvider
 from ..index import ChunkStore, SearchHit
 from ..llm import LanguageModel, LLMError
+from .floor import RelevanceFloor
 
 SYSTEM_PROMPT = """\
 You decide whether some retrieved passages are enough to answer a question.
@@ -82,6 +83,12 @@ class IterativeRetriever:
             enough for most genuine multi-hop questions; more mostly buys
             latency.
         per_round: How many hits each round retrieves.
+        floor: Optional. Applied to each round's results before the model is
+            asked what is still missing, which matters more here than it
+            looks: a follow-up query reasons about what came back, so letting
+            irrelevant passages into that decision invites a second search
+            built on their vocabulary. A round that returns nothing
+            admissible ends the loop instead of wandering.
     """
 
     def __init__(
@@ -92,6 +99,7 @@ class IterativeRetriever:
         *,
         max_rounds: int = 3,
         per_round: int = 10,
+        floor: RelevanceFloor | None = None,
     ) -> None:
         if max_rounds < 1:
             raise ValueError("max_rounds must be at least 1")
@@ -100,6 +108,7 @@ class IterativeRetriever:
         self.model = model
         self.max_rounds = max_rounds
         self.per_round = per_round
+        self.floor = floor
 
     def retrieve(self, question: str, *, principal: Principal) -> RetrievalResult:
         collected: dict[str, SearchHit] = {}
@@ -128,12 +137,13 @@ class IterativeRetriever:
     # -- internals ---------------------------------------------------------
 
     def _search(self, query: str, principal: Principal) -> list[SearchHit]:
-        return self.store.search(
+        hits = self.store.search(
             principal=principal,
             query=query,
             query_vector=self.embedder.embed_query(query),
             limit=self.per_round,
         )
+        return self.floor.apply(hits) if self.floor else hits
 
     def _next_query(
         self, question: str, hits: list[SearchHit], already_asked: list[str]

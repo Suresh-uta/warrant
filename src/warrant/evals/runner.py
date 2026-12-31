@@ -57,7 +57,7 @@ from ..authz import Principal, authorize
 from ..documents import Chunk, ChunkState
 from ..embedding import EmbeddingProvider
 from ..index import ChunkStore, SearchHit
-from ..retrieval import Reranker
+from ..retrieval import RelevanceFloor, Reranker
 from .cases import EvalCase, EvalSuite, GoldReference, SuiteError
 from .metrics import (
     Leak,
@@ -76,7 +76,11 @@ Retrieve = Callable[[str, Principal], Sequence[SearchHit]]
 
 
 def store_retriever(
-    store: ChunkStore, embedder: EmbeddingProvider, *, limit: int = 10
+    store: ChunkStore,
+    embedder: EmbeddingProvider,
+    *,
+    limit: int = 10,
+    floor: RelevanceFloor | None = None,
 ) -> Retrieve:
     """A single-shot hybrid search, the baseline every change is measured against.
 
@@ -84,15 +88,21 @@ def store_retriever(
     limit caps recall@k at limit/k and the shortfall looks like a retrieval
     failure rather than the configuration error it is — ``EvalRunner`` checks
     for this where it can.
+
+    ``floor`` is how a candidate threshold gets measured before it is adopted.
+    Running the suite with and without one puts a number on both sides of the
+    trade: a floor buys precision and abstention, and pays for them in recall
+    as soon as it is set too high.
     """
 
     def retrieve(question: str, principal: Principal) -> Sequence[SearchHit]:
-        return store.search(
+        hits = store.search(
             principal=principal,
             query=question,
             query_vector=embedder.embed_query(question),
             limit=limit,
         )
+        return floor.apply(hits) if floor else hits
 
     return retrieve
 
@@ -104,6 +114,7 @@ def reranking_retriever(
     *,
     candidates: int = 50,
     limit: int = 10,
+    floor: RelevanceFloor | None = None,
 ) -> Retrieve:
     """Retrieve wide, then rerank down. The strategy ``store_retriever`` is
     the baseline for.
@@ -125,6 +136,8 @@ def reranking_retriever(
             query_vector=embedder.embed_query(question),
             limit=candidates,
         )
+        if floor is not None:
+            hits = floor.apply(hits)
         return reranker.apply(question, hits, limit=limit)
 
     return retrieve

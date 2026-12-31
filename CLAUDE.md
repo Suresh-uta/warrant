@@ -86,7 +86,7 @@ Corollaries that are easy to break by accident:
   closure-captured per request; the invariant is currently kept by absence,
   which is not the same as solved. See `docs/architecture.md`.
 
-## Retrieval invariant
+## Retrieval invariants
 
 ACL filters are applied **inside every search leg, before scoring** — keyword
 and vector both. Never post-filter.
@@ -100,6 +100,14 @@ relevance complaint rather than an authorization bug.
 `tests/authz/test_policy.py` asserts that `AclFilter` and `authorize` agree on
 every case. Keep that equivalence — drift in one direction leaks, drift in the
 other silently destroys recall.
+
+**Nothing that varies by caller may become a quality threshold.** `RelevanceFloor`
+reads `vector_score` and never `keyword_score`, because `bm25_scores` computes
+its statistics over the set each caller may see — so a BM25 threshold would
+admit a chunk for one person and reject it for another, and present as "search
+got worse" rather than as anything about access. Same failure as
+post-filtering, reached from the other side. See ADR 0004, which also records
+why keyword *presence* failed as a signal when it was measured.
 
 ## Conventions
 

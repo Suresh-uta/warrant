@@ -236,10 +236,13 @@ Three things that follow, and are easy to get wrong:
   scored at all. Counting that as a miss would make correct denial look like
   bad retrieval, which is the artifact the whole design avoids.
 
-The last case fails on purpose. There is no relevance floor, so something
+The last case fails on a default run, on purpose. No floor is set, so something
 always ranks first and the agent gets the refund policy back when asked about
-France. Finding the threshold that fixes it without costing recall on the
-cases above is what the harness is for.
+France. Re-running with `--min-score 0.1` makes that case pass and leaves every
+quality number at 1.00 — which is the harness being used for its purpose, and
+also a demonstration of its limit. Recall was already 1.00 on two documents, so
+"no recall cost" here means "no cost a corpus this small could show". The
+honest reading is that the mechanism works, not that 0.1 is the right number.
 
 Every report records the strategy that produced it, because two runs can
 differ entirely by one having reranked and no metric saying so.
@@ -267,7 +270,7 @@ for CI or for comparing one run against the next.
 | **enrichment** | per-chunk context, with the prompt-caching economics handled |
 | **embedding** | interface + deterministic fake, Titan and Cohere on Bedrock |
 | **index** | in-memory reference store, OpenSearch adapter |
-| **retrieval** | hybrid BM25 + vector, fused by rank; bounded multi-hop loop; reranking, with version de-duplication |
+| **retrieval** | hybrid BM25 + vector, fused by rank; bounded multi-hop loop; reranking, with version de-duplication; relevance floor and abstention |
 | **answer** | citations, computed staleness warnings, groundedness check |
 | **ingest** | idempotent pipeline, safe permission updates, reconciliation, per-stage artifact cache |
 | **api** | FastAPI surface |
@@ -303,8 +306,12 @@ never need credentials.
 - **No baseline to regress against.** `warrant eval --json` writes the shape a
   baseline would take; nothing stores or compares one yet, which is why
   `--fail-on` defaults to leakage rather than to any quality drop.
-- **No relevance floor.** A caller searching for something unrelated still gets
-  their own documents back, because something always ranks first.
+- **No calibrated relevance floor.** The mechanism exists and is off by
+  default (`--min-score`, ADR 0004). No threshold ships with it, because
+  `HashingEmbedder` has no semantics — its cosines measure hash collisions, so
+  a number calibrated here would be noise. A floor is also not portable
+  between stores: the in-memory store scores every candidate, while a kNN
+  query scores only its own top *k* and leaves the rest exempt.
 - **PDF tables are detected by whitespace.** Good enough for aligned columns,
   blind to single-space separation. Table-heavy PDFs need a layout-aware
   extractor; `parsing/pdf.py` says so at the top.
@@ -314,7 +321,8 @@ never need credentials.
 
 ## Roadmap
 
-- [ ] An eval corpus big enough to answer the two questions above
+- [ ] An eval corpus big enough to answer the two questions above, and to
+      calibrate a relevance floor worth shipping as a default
 - [ ] Stored baselines, so a quality regression can fail a build
 - [ ] Postgres/pgvector store
 - [ ] Zero-downtime reindex: build alongside, evaluate, swap the alias

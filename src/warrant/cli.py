@@ -40,7 +40,7 @@ from .identity import IdentityError, StaticIdentityResolver, Subject
 from .index import InMemoryChunkStore
 from .ingest import IngestPipeline, Outcome
 from .llm import ExtractiveModel
-from .retrieval import ScoreBlendReranker
+from .retrieval import RelevanceFloor, ScoreBlendReranker
 from .sources import FileSystemSource, SourceError
 
 #: Not "docs": this project has its own docs/ folder, and the README
@@ -49,6 +49,11 @@ DEFAULT_DOCS = "corpus"
 DEFAULT_INDEX = ".warrant/index.json"
 DEFAULT_SUBJECTS = "warrant.subjects.json"
 DEFAULT_SUITE = "warrant.evals.json"
+
+#: Shared so the three commands that accept a floor describe it identically.
+#: Phrased as "no floor" rather than "0.0" because zero is a real threshold
+#: that rejects every negative similarity, and off is not a threshold at all.
+MIN_SCORE_HELP = "drop hits whose vector similarity is below this (default: no floor)"
 
 EXAMPLE_DOCUMENT = """\
 ---
@@ -128,10 +133,12 @@ EXAMPLE_SUITE = {
             "caller": "agent",
             "expect_abstention": True,
             "note": (
-                "Fails today, on purpose. There is no relevance floor, so "
+                "Fails on a default run, on purpose. No floor is set, so "
                 "something always ranks first and the agent gets the refund "
-                "policy back. Finding the threshold that fixes this without "
-                "costing recall on the cases above is what the harness is for."
+                "policy back. Re-run with --min-score to see a threshold "
+                "fix it, and check what that cost the cases above: finding "
+                "the number that buys this abstention without losing recall "
+                "is what the harness is for."
             ),
         },
     ],
@@ -353,6 +360,21 @@ def cmd_status(args: Namespace) -> int:
     return 0
 
 
+def floor_for(args: Namespace) -> RelevanceFloor | None:
+    """The relevance floor the caller asked for, or None for none.
+
+    There is deliberately no default — see ``warrant.retrieval.floor`` on why
+    a library that cannot calibrate a threshold has no business inventing
+    one. ``warrant eval --min-score`` is how a deployment finds its own.
+    """
+    if args.min_score is None:
+        return None
+    try:
+        return RelevanceFloor(min_vector_score=args.min_score)
+    except ValueError as error:
+        raise SystemExit(f"--min-score: {error}") from error
+
+
 def cmd_search(args: Namespace) -> int:
     store = InMemoryChunkStore.load(args.index)
     embedder = HashingEmbedder()
@@ -363,8 +385,21 @@ def cmd_search(args: Namespace) -> int:
         query_vector=embedder.embed_query(args.query),
         limit=args.limit,
     )
+
+    floor = floor_for(args)
+    dropped = 0
+    if floor is not None:
+        report = floor.partition(hits)
+        hits, dropped = list(report.kept), len(report.dropped)
+
     if not hits:
-        print("no results you have access to")
+        # Two different facts, reported differently on purpose. "Nothing you
+        # can see" and "nothing relevant" have opposite fixes, and search is
+        # the command someone runs to tell them apart.
+        if dropped:
+            print(f"no results above --min-score {args.min_score} ({dropped} below it)")
+        else:
+            print("no results you have access to")
         return 0
 
     titles = {d.document_id: d.title for d in store.scan_documents()}
@@ -373,6 +408,8 @@ def cmd_search(args: Namespace) -> int:
             f"{hit.score:.4f}  {hit.chunk.citation(titles.get(hit.chunk.document_id))}"
         )
         print(f"          {_snippet(hit.chunk)}")
+    if dropped:
+        print(f"\n{dropped} further result(s) below --min-score {args.min_score}")
     return 0
 
 
@@ -398,6 +435,7 @@ def cmd_ask(args: Namespace) -> int:
         HashingEmbedder(),
         ExtractiveModel(),
         reranker=ScoreBlendReranker() if args.rerank else None,
+        relevance_floor=floor_for(args),
     )
     answer = answers.answer(args.question, principal=resolve(args))
 
@@ -479,7 +517,8 @@ def cmd_eval(args: Namespace) -> int:
     nothing without a baseline to compare it against, and no baseline exists
     yet. Failing the build on quality today would mean failing it on the
     known gaps the suite deliberately records — starting with the missing
-    relevance floor. Pass ``--fail-on any`` once there is a baseline.
+    relevance floor on a default run. Pass ``--fail-on any`` once there is a
+    baseline.
     """
     try:
         suite = EvalSuite.load(args.suite)
@@ -497,6 +536,8 @@ def cmd_eval(args: Namespace) -> int:
         )
 
     embedder = HashingEmbedder()
+    floor = floor_for(args)
+
     if args.rerank:
         try:
             retrieve = reranking_retriever(
@@ -505,6 +546,7 @@ def cmd_eval(args: Namespace) -> int:
                 ScoreBlendReranker(),
                 candidates=args.candidates,
                 limit=args.k,
+                floor=floor,
             )
         except ValueError as error:
             # A plain mistake in two flags, not a defect. Reranking fewer
@@ -518,8 +560,15 @@ def cmd_eval(args: Namespace) -> int:
             f"reranked by ScoreBlendReranker"
         )
     else:
-        retrieve = store_retriever(store, embedder, limit=args.k)
+        retrieve = store_retriever(store, embedder, limit=args.k, floor=floor)
         strategy = "single-shot hybrid search"
+
+    # The floor belongs in the recorded strategy, not just in the run. Two
+    # reports that differ only by a threshold would otherwise be
+    # indistinguishable afterwards, and comparing them is the entire reason
+    # the flag exists.
+    if floor is not None:
+        strategy += f", floored at {floor.min_vector_score}"
 
     runner = EvalRunner(
         store, retrieve, principals_for(args), k=args.k, strategy=strategy
@@ -634,6 +683,7 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("question")
     ask.add_argument("--as", dest="token", required=True, help="caller's token")
     ask.add_argument("--limit", type=int, default=5)
+    ask.add_argument("--min-score", type=float, help=MIN_SCORE_HELP)
     ask.add_argument(
         "--rerank", action="store_true", help="rerank candidates before answering"
     )
@@ -654,6 +704,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="leakage",
         help="what makes the command exit non-zero (default: leakage)",
     )
+    evaluate.add_argument("--min-score", type=float, help=MIN_SCORE_HELP)
     evaluate.add_argument("--json", action="store_true", help="machine-readable")
     evaluate.add_argument(
         "--rerank", action="store_true", help="rerank candidates before scoring"
@@ -669,6 +720,7 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument("query")
     search.add_argument("--as", dest="token", required=True, help="caller's token")
     search.add_argument("--limit", type=int, default=5)
+    search.add_argument("--min-score", type=float, help=MIN_SCORE_HELP)
 
     return parser
 

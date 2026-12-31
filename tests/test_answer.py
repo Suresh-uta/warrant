@@ -3,7 +3,12 @@
 from dataclasses import replace
 from datetime import date
 
-from warrant.answer import AnswerService, groundedness, ungrounded_terms
+from warrant.answer import (
+    NO_PASSAGES,
+    AnswerService,
+    groundedness,
+    ungrounded_terms,
+)
 from warrant.authz import DocumentACL, Principal
 from warrant.documents import (
     Chunk,
@@ -15,7 +20,7 @@ from warrant.documents import (
 from warrant.embedding import HashingEmbedder
 from warrant.index import InMemoryChunkStore
 from warrant.llm import ExtractiveModel, ScriptedModel
-from warrant.retrieval import ScoreBlendReranker
+from warrant.retrieval import RelevanceFloor, ScoreBlendReranker
 
 EMBEDDER = HashingEmbedder(dimensions=512)
 
@@ -305,3 +310,86 @@ def test_the_candidate_pool_is_never_smaller_than_what_is_returned():
         build_store(), EMBEDDER, ExtractiveModel(), max_passages=10, candidates=2
     )
     assert answers.candidates == 10
+
+
+# --- the relevance floor ---------------------------------------------------
+
+
+UNRELATED = "what is the capital of France"
+
+
+def test_without_a_floor_an_unrelated_question_is_answered_anyway():
+    """The gap the floor closes, demonstrated first so the next test is
+    measuring a change rather than describing one."""
+    answer = service(build_store(), ExtractiveModel()).answer(
+        UNRELATED, principal=ANALYST
+    )
+    assert answer.citations
+    assert answer.text != NO_PASSAGES
+
+
+def test_a_floor_turns_an_unrelated_question_into_an_abstention():
+    answers = AnswerService(
+        build_store(),
+        EMBEDDER,
+        ExtractiveModel(),
+        relevance_floor=RelevanceFloor(min_vector_score=1.0),
+    )
+    answer = answers.answer(UNRELATED, principal=ANALYST)
+
+    assert answer.text == NO_PASSAGES
+    assert answer.citations == ()
+
+
+def test_the_abstention_wording_does_not_distinguish_why():
+    """Deliberate. "Nothing relevant" and "nothing you can see" share one
+    message on the answer path, because telling a caller which one applies is
+    a question about the corpus they were not granted. ``warrant search`` is
+    where an operator gets the distinction."""
+    floored = AnswerService(
+        build_store(),
+        EMBEDDER,
+        ExtractiveModel(),
+        relevance_floor=RelevanceFloor(min_vector_score=1.0),
+    ).answer(UNRELATED, principal=ANALYST)
+    forbidden = service(build_store(), ExtractiveModel()).answer(
+        "who approves refunds", principal=OUTSIDER
+    )
+    assert floored.text == forbidden.text == NO_PASSAGES
+
+
+def test_a_calibrated_floor_still_answers_the_question_it_should():
+    """A floor has to cost nothing on a question the corpus does answer, or it
+    has traded one silent failure for a louder one. 0.1 is measured against
+    this fixture, not a recommendation — see the module it configures."""
+    answers = AnswerService(
+        build_store(),
+        EMBEDDER,
+        ExtractiveModel(),
+        relevance_floor=RelevanceFloor(min_vector_score=0.1),
+    )
+
+    assert answers.answer("who approves refunds", principal=ANALYST).citations
+    assert answers.answer(UNRELATED, principal=ANALYST).text == NO_PASSAGES
+
+
+def test_the_floor_runs_before_the_reranker():
+    """Order matters: flooring second would discard admissible hits the
+    reranker had put below its limit and keep nothing in their place. Proven
+    by a reranker that records what it was handed."""
+    handed: list[str] = []
+
+    class Recording(ScoreBlendReranker):
+        def rerank(self, query, hits):
+            handed.extend(hit.chunk.chunk_id for hit in hits)
+            return super().rerank(query, hits)
+
+    AnswerService(
+        build_store(),
+        EMBEDDER,
+        ExtractiveModel(),
+        reranker=Recording(),
+        relevance_floor=RelevanceFloor(min_vector_score=1.0),
+    ).answer(UNRELATED, principal=ANALYST)
+
+    assert handed == []  # nothing admissible ever reached it

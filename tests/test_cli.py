@@ -360,8 +360,9 @@ def test_eval_breaks_quality_out_per_caller(project, capsys):
 
 
 def test_eval_reports_a_known_gap_without_failing_the_build(project, capsys):
-    """No relevance floor, so the abstention case fails. The gate passed, so
-    the command still exits 0 — see cmd_eval on why that is the default."""
+    """No floor on a default run, so the abstention case fails. The gate
+    passed, so the command still exits 0 — see cmd_eval on why that is the
+    default."""
     ready(project, capsys)
     assert run("eval") == 0
     out = capsys.readouterr().out
@@ -495,3 +496,62 @@ def test_ask_accepts_rerank(project, capsys):
     args = ("ask", "who approves something over 500", "--as", "tok-exec")
     assert run(*args, "--rerank") == 0
     assert "Compensation Review" in capsys.readouterr().out
+
+
+# --- the relevance floor ---------------------------------------------------
+
+
+def test_eval_min_score_fixes_the_abstention_case(project, capsys):
+    """The starter suite's last case fails by design and the flag is the fix.
+    Worth asserting end to end: it is the one place the library's claim about
+    abstention is checked against the suite that records the gap."""
+    ready(project, capsys)
+    run("eval", "--min-score", "0.1")
+    out = capsys.readouterr().out
+    assert "expected abstention" not in out
+
+
+def test_eval_records_the_floor_in_the_strategy(project, capsys):
+    """Two reports differing only by a threshold must not be
+    indistinguishable afterwards — comparing them is why the flag exists."""
+    ready(project, capsys)
+    run("eval", "--min-score", "0.25", "--json")
+    report = json.loads(capsys.readouterr().out)
+    assert "floored at 0.25" in report["strategy"]
+
+
+def test_a_percentage_where_a_similarity_was_wanted_is_refused(project, capsys):
+    """--min-score 70 would silently drop every result and read as a corpus
+    that had gone missing."""
+    ready(project, capsys)
+    with pytest.raises(SystemExit) as exit:
+        run("eval", "--min-score", "70")
+    assert "cosine" in str(exit.value)
+
+
+def test_search_distinguishes_nothing_relevant_from_nothing_visible(project, capsys):
+    """The two have opposite fixes, and search is the command someone runs to
+    tell them apart."""
+    ready(project, capsys)
+
+    run("search", "what is the capital of France", "--as", "tok-agent")
+    assert "no results" not in capsys.readouterr().out  # the gap, unfloored
+
+    run(
+        "search",
+        "what is the capital of France",
+        "--as",
+        "tok-agent",
+        "--min-score",
+        "0.1",
+    )
+    out = capsys.readouterr().out
+    assert "below it" in out
+    assert "no results you have access to" not in out
+
+
+def test_ask_abstains_under_a_floor(project, capsys):
+    ready(project, capsys)
+    argv = ("ask", "what is the capital of France", "--as", "tok-agent")
+    run(*argv, "--min-score", "0.1")
+    assert "could not find anything" in capsys.readouterr().out

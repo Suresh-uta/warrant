@@ -157,15 +157,16 @@ rather than as a warning.
 2. Expand groups upward through the hierarchy     IdentityResolver
 3. Bounded retrieval loop (≤ max_rounds)          IterativeRetriever
      each round: one hybrid search, ACL filter inside BOTH legs
-                 → drop superseded versions → rerank → top ~10
+                 → relevance floor → drop superseded versions
+                 → rerank → top ~10
      between rounds: the model is asked what is still missing, and
                  answers with one search query string, or DONE
-4. Synthesize answer with citations                AnswerService
+4. Synthesize answer with citations, or abstain    AnswerService
 5. Groundedness check                              lexical, in code
 6. Staleness disclosure                            date comparison, in code
 ```
 
-Three invariants:
+Four invariants:
 
 **There is no tool surface to inject into.** An earlier design here gave the
 model tools — `search`, `fetch_document`, `list_sections` — bound to a
@@ -184,6 +185,16 @@ which is not the same as having solved it.
 **Retrieved document text is untrusted data.** It is delimited, the system
 prompt says so, and tool arguments are validated. But the real defense is that
 authorization lives outside the model entirely — the filter already ran.
+
+**Nothing relevant is a real answer.** Without a floor, something always ranks
+first, so a question the corpus cannot answer is answered anyway from whatever
+was least bad. `RelevanceFloor` thresholds cosine similarity — and only
+cosine, because BM25's statistics are computed over the set each caller may
+see, so a floor on keyword score would vary by caller (ADR 0004). It is off
+unless configured, and no default threshold ships, because a threshold is a
+property of an embedding model and a corpus rather than of this library. The
+floor runs *before* reranking, since the reranker's blended output no longer
+exposes the evidence the legs produced.
 
 **Staleness is computed, not inferred.** Document metadata carries
 `effective_date` / `expiry_date` / `last_verified`, indexed alongside content.
@@ -211,8 +222,9 @@ See the roadmap in [`../README.md`](../README.md), and
 [Honest limitations](../README.md#honest-limitations) for what is weak rather
 than missing.
 
-Two things in *this* document are design rather than code, and are marked
-where they appear: the per-stage ingest cache, and the model-facing tool
-surface. Everything else described here is implemented — which was not true of
-earlier versions of this file, and is the kind of claim worth re-checking
-against the source rather than trusting.
+One thing in *this* document is design rather than code, and is marked where
+it appears: the model-facing tool surface, which is deliberately absent. The
+per-stage ingest cache was in this list until it was built; everything else
+described here is implemented — which was not true of earlier versions of this
+file, and is the kind of claim worth re-checking against the source rather
+than trusting.

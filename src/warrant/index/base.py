@@ -46,12 +46,17 @@ class SearchHit:
     whether it was a perfect match or merely the least bad of three bad
     options. Only the leg scores can tell those apart.
 
-    That matters for a gap worth naming: **there is no relevance floor.** A
-    query unrelated to anything a caller can see still returns their
-    documents, best-first, because something always ranks first. Choosing a
-    threshold needs calibration against a real corpus and a real embedding
-    model, which is what the eval harness is for — picking a number now
-    would be exactly the kind of change this project says it does not ship.
+    That is what ``warrant.retrieval.RelevanceFloor`` reads, and only
+    ``vector_score``: BM25's statistics are computed over what each caller may
+    see, so a floor on ``keyword_score`` would vary by caller (ADR 0004). A
+    search returns everything it found regardless — nothing here applies a
+    floor, because a store's job is to report what matched and how well, not
+    to decide what was worth matching.
+
+    ``vector_score`` may be ``None`` where the vector leg scored only its own
+    top *k*, as a kNN query does. That absence is load-bearing downstream: it
+    is the difference between "far away" and "never measured", and the floor
+    treats it as the latter.
     """
 
     chunk: Chunk

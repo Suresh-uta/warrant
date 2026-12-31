@@ -21,7 +21,12 @@ from ..documents import Document
 from ..embedding import EmbeddingProvider
 from ..index import ChunkStore, SearchHit
 from ..llm import LanguageModel
-from ..retrieval import IterativeRetriever, Reranker, dedupe_versions
+from ..retrieval import (
+    IterativeRetriever,
+    RelevanceFloor,
+    Reranker,
+    dedupe_versions,
+)
 from .grounding import groundedness
 from .models import Answer, Citation
 
@@ -109,6 +114,7 @@ class AnswerService:
         groundedness_floor: float = 0.6,
         retriever: IterativeRetriever | None = None,
         reranker: Reranker | None = None,
+        relevance_floor: RelevanceFloor | None = None,
         candidates: int = 50,
     ) -> None:
         #: Optional. With one, a question whose answer spans two documents
@@ -120,6 +126,14 @@ class AnswerService:
         #: directly. Either way superseded versions are removed — see
         #: _retrieve.
         self.reranker = reranker
+        #: Optional, and distinct from groundedness_floor below: this one
+        #: decides whether a passage is worth citing, that one whether the
+        #: answer stayed inside the passages it was given. Without it a
+        #: question unrelated to the corpus is still answered from whatever
+        #: ranked first. Safe to set here as well as on the retriever — the
+        #: test is a predicate on one hit, so applying it twice changes
+        #: nothing.
+        self.relevance_floor = relevance_floor
         self.candidates = max(candidates, max_passages)
         self.store = store
         self.embedder = embedder
@@ -184,6 +198,14 @@ class AnswerService:
                 query_vector=self.embedder.embed_query(question),
                 limit=pool,
             )
+
+        # Before the reranker, not after. The floor judges the evidence the
+        # search legs produced, which a reranker's blended output no longer
+        # exposes; and flooring second would discard admissible hits that the
+        # reranker had ranked below its limit while keeping nothing in their
+        # place.
+        if self.relevance_floor is not None:
+            hits = self.relevance_floor.apply(hits)
 
         if self.reranker is not None:
             hits = self.reranker.apply(question, hits, limit=self.max_passages)
